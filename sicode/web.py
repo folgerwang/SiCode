@@ -191,6 +191,43 @@ class Task:
         return "\n".join(out)[-limit:]
 
 
+STAGE_EXTS = {
+    ".svg": "image/svg+xml",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".glb": "model/gltf-binary",
+    ".gltf": "model/gltf+json",
+    ".obj": "model/obj",
+    ".stl": "model/stl",
+}
+
+
+def _scan_media_files(root, max_files=5000):
+    """Snapshot workspace media & stage files as rel_path -> (mtime_ns, size, mime)."""
+    out = {}
+    if not root or not os.path.isdir(root):
+        return out
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and d != ".sicode"]
+        for fn in filenames:
+            seen += 1
+            if seen > max_files:
+                return out
+            ext = os.path.splitext(fn)[1].lower()
+            mime = MEDIA_EXTS.get(ext) or STAGE_EXTS.get(ext)
+            if not mime:
+                continue
+            full = os.path.join(dirpath, fn)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            rel = os.path.relpath(full, root).replace("\\", "/")
+            out[rel] = (st.st_mtime_ns, st.st_size, mime)
+    return out
+
+
 class Web:
     def __init__(self, a):
         self.a = a
@@ -1040,6 +1077,8 @@ class Web:
             should_stop=lambda: self.stop or (run_id is not None and self.active.get(task.id, {}).get("run_id") != run_id),
         )
         self.ws.begin_turn()
+        media_before = _scan_media_files(self.ws.root)
+        turn_item_start = len(task.items)
         t0 = time.monotonic()
         tokens_before = self.usage["local"] + self.usage["in"] + self.usage["out"] + self.usage["cloud_est"]
         c_ratio = self.project_cloud_ratio.get(os.path.realpath(task.workspace), 10)
@@ -1089,6 +1128,24 @@ class Web:
             if run_id is None or self.active.get(task.id, {}).get("run_id") == run_id:
                 self.add(type="error", text=str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}")
         finally:
+            media_after = _scan_media_files(self.ws.root)
+            generated = [
+                {"name": os.path.basename(rel), "mime": mime, "rel": rel}
+                for rel, (mtime, sz, mime) in sorted(media_after.items())
+                if sz > 0 and media_before.get(rel) != (mtime, sz, mime)
+            ]
+            if generated:
+                target = next(
+                    (it for it in reversed(task.items[turn_item_start:]) if it.get("type") == "assistant"),
+                    None,
+                )
+                if target is not None:
+                    existing = list(target.get("media") or [])
+                    seen_rel = {m.get("rel") for m in existing}
+                    merged = existing + [m for m in generated if m["rel"] not in seen_rel]
+                    self.update(target, media=merged)
+                else:
+                    self.add(type="assistant", who="local" if route == "local" else used_p, text="", media=generated)
             if route in ("hybrid", "cloud") and used_p != "api":
                 reply_chars = sum(len(str(it.get("text", ""))) for it in task.items[-4:] if it.get("type") == "assistant")
                 self.usage["cloud_est"] += max(200, (len(prompt_text) + reply_chars) // 4)
@@ -1559,6 +1616,8 @@ def make_handler(web, token):
                                                  "access token)"})
             if u.path == "/api/events":
                 return self.events()
+            if u.path == "/api/media":
+                return self.serve_media(q)
             try:
                 out = web.api(u.path, q, body)
             except (OSError, ValueError) as e:
@@ -1566,6 +1625,63 @@ def make_handler(web, token):
             if out is None:
                 return self.reply(404, {"error": "not found"})
             self.reply(200, out)
+
+        def serve_media(self, q):
+            t = web.tasks.get(q.get("task", ""))
+            ws = Workspace(t.workspace if t else web.a.dir, lambda c: False)
+            try:
+                p = ws.path(q.get("path", ""))
+            except (OSError, ValueError) as e:
+                return self.reply(400, {"error": str(e)})
+            if not os.path.isfile(p):
+                return self.reply(404, {"error": "not found"})
+            ext = os.path.splitext(p)[1].lower()
+            mime = MEDIA_EXTS.get(ext) or STAGE_EXTS.get(ext)
+            if not mime:
+                return self.reply(403, {"error": "unsupported media type"})
+            size = os.path.getsize(p)
+            rng = self.headers.get("Range")
+            start, end, status = 0, max(0, size - 1), 200
+            if rng and rng.startswith("bytes=") and size > 0:
+                spec = rng[6:].split(",", 1)[0].strip()
+                if "-" in spec:
+                    a_s, b_s = spec.split("-", 1)
+                    if a_s == "" and b_s.isdigit():
+                        start = max(0, size - int(b_s))
+                    elif a_s.isdigit():
+                        start = int(a_s)
+                        if b_s.isdigit():
+                            end = min(size - 1, int(b_s))
+                    if start <= end < size:
+                        status = 206
+                    else:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.end_headers()
+                        return
+            length = (end - start + 1) if size > 0 else 0
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if length > 0:
+                try:
+                    with open(p, "rb") as f:
+                        f.seek(start)
+                        rem = length
+                        while rem > 0:
+                            chunk = f.read(min(65536, rem))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            rem -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
 
         def events(self):
             self.send_response(200)

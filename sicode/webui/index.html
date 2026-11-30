@@ -95,6 +95,23 @@ button.danger:hover:not(:disabled) { background: rgba(190, 40, 40, .08); }
 .md table { border-collapse: collapse; margin: .6em 0; display: block; overflow-x: auto; }
 .md th, .md td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; }
 .md a { color: var(--accent); }
+.media-box { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+.media-card { border: 1px solid var(--line); border-radius: 10px; background: var(--card); overflow: hidden; max-width: 100%; }
+.media-card img, .md img.media-inline { display: block; max-width: min(460px, 100%); max-height: 360px; object-fit: contain; cursor: zoom-in; background: var(--bg); border-radius: 8px; }
+.media-card video, .md video.media-inline { display: block; max-width: min(520px, 100%); max-height: 360px; background: #000; border-radius: 8px; }
+.media-card audio, .md audio.media-inline { display: block; width: min(360px, 76vw); max-width: 100%; margin: 6px 8px 2px; }
+.md .media-inline { margin: 6px 0; border: 1px solid var(--line); }
+.media-cap { font-size: 11.5px; color: var(--dim); padding: 4px 8px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.media-cap a { color: var(--accent); text-decoration: none; flex: none; }
+.media-cap a:hover { text-decoration: underline; }
+.stage { border: 1px solid var(--line); border-radius: 12px; background: var(--card); box-shadow: var(--shadow); overflow: hidden; margin: .7em 0; width: 100%; }
+.stage-bar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.stage-bar .title { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stage-bar button { padding: 2px 8px; font-size: 11.5px; border-radius: 6px; }
+.stage-bar button.on { background: var(--line); font-weight: 600; }
+.stage-frame { width: 100%; height: 420px; border: 0; display: block; background: #fff; }
+.stage.tall .stage-frame { height: 660px; }
+.stage-code { margin: 0 !important; border: 0 !important; border-radius: 0 !important; max-height: 420px; overflow: auto; }
 details.think { color: var(--dim); font-size: 13px; }
 details.think summary { cursor: pointer; list-style: none; display: inline-flex; gap: 6px; align-items: center; }
 details.think summary::-webkit-details-marker { display: none; }
@@ -261,15 +278,173 @@ async function api(path, body) {
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 const esc = s => s.replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
 
+const MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|svg|mp4|mov|webm|mkv|avi|mp3|wav|m4a|aac|flac|ogg|opus|wma|html?|glb|gltf|obj|stl)$/i;
+const VIDEO_EXT_RE = /\.(mp4|mov|webm|mkv|avi)$/i;
+const AUDIO_EXT_RE = /\.(mp3|wav|m4a|aac|flac|ogg|opus|wma)$/i;
+const MODEL3D_EXT_RE = /\.(glb|gltf|obj|stl)$/i;
+const HTML_EXT_RE = /\.html?$/i;
+function normMediaPath(p) { return String(p || '').trim().replace(/\\/g, '/').replace(/^\.\//, ''); }
+function mediaKind(mime, path) {
+  const m = String(mime || '');
+  const p = String(path || '');
+  if (m === 'text/html' || m.startsWith('text/html;') || HTML_EXT_RE.test(p)) return 'html';
+  if (m.startsWith('model/') || MODEL3D_EXT_RE.test(p)) return '3d';
+  if (m.startsWith('image/')) return 'image';
+  if (m.startsWith('video/')) return 'video';
+  if (m.startsWith('audio/')) return 'audio';
+  if (VIDEO_EXT_RE.test(p)) return 'video';
+  if (AUDIO_EXT_RE.test(p)) return 'audio';
+  if (MEDIA_EXT_RE.test(p)) return 'image';
+  return '';
+}
+function mediaUrl(rel) {
+  const s = String(rel || '').trim();
+  if (/^https?:\/\//i.test(s)) return s;
+  return '/api/media?t=' + encodeURIComponent(token) + '&task=' + encodeURIComponent(cur || '') + '&path=' + encodeURIComponent(normMediaPath(s));
+}
+function makeStageHtml(kind, code) {
+  if (kind === 'html' || kind === 'htm') return code;
+  if (kind === 'svg') {
+    return '<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;display:flex;align-items:center;justify-content:center;background:#fff;overflow:auto}svg{max-width:100%;max-height:100%}</style></head><body>' + code + '</body></html>';
+  }
+  if (kind === 'mermaid') {
+    const safe = esc(code);
+    return '<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:12px;background:#fff;font-family:system-ui,sans-serif;display:flex;justify-content:center;align-items:flex-start;min-height:100%}pre{white-space:pre-wrap;font:12px monospace;color:#444}</style></head><body><div class="mermaid">' + safe + '</div><script type="module">import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";try{mermaid.initialize({startOnLoad:true,theme:"default"});}catch(e){}<\/script></body></html>';
+  }
+  return code;
+}
+function make3DViewerHtml(absUrl, ext) {
+  const u = JSON.stringify(absUrl), e = JSON.stringify(ext.toLowerCase());
+  return `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;overflow:hidden;background:#111318;font-family:system-ui,sans-serif;color:#eee}#hud{position:fixed;top:8px;left:8px;display:flex;gap:6px;z-index:10}#hud button{background:rgba(30,34,42,.82);color:#eee;border:1px solid rgba(255,255,255,.16);border-radius:6px;padding:4px 9px;font-size:12px;cursor:pointer}#hud button.on{background:#3b82f6;border-color:#3b82f6}#msg{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;font-size:13px;color:#bbb;pointer-events:none}</style></head><body><div id="hud"><button id="rot" class="on">Auto-rotate</button><button id="wire">Wireframe</button><button id="rst">Reset</button></div><div id="msg">Loading 3D model...</div><script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js';
+import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/controls/OrbitControls.js';
+import { GLTFLoader } from 'https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/loaders/GLTFLoader.js';
+import { OBJLoader } from 'https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/loaders/OBJLoader.js';
+import { STLLoader } from 'https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/loaders/STLLoader.js';
+const url = ${u}, ext = ${e}, msg = document.getElementById('msg');
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0x111318);
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.01, 1000);
+const renderer = new THREE.WebGLRenderer({antialias: true}); renderer.setSize(innerWidth, innerHeight); renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+const controls = new OrbitControls(camera, renderer.domElement); controls.enableDamping = true; controls.autoRotate = true; controls.autoRotateSpeed = 1.6;
+scene.add(new THREE.HemisphereLight(0xffffff, 0x334155, 1.4));
+const dir = new THREE.DirectionalLight(0xffffff, 1.6); dir.position.set(4, 7, 5); scene.add(dir);
+const grid = new THREE.GridHelper(10, 20, 0x334155, 0x1e293b); scene.add(grid);
+let root = null, wire = false;
+function fit(obj) {
+  const box = new THREE.Box3().setFromObject(obj), size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
+  const maxD = Math.max(size.x, size.y, size.z, 0.001), sc = 3 / maxD;
+  obj.scale.multiplyScalar(sc); obj.position.sub(center.multiplyScalar(sc));
+  const b2 = new THREE.Box3().setFromObject(obj); obj.position.y -= b2.min.y;
+  camera.position.set(3.2, 2.4, 3.6); controls.target.set(0, Math.max(0.4, (b2.max.y - b2.min.y) / 2), 0); controls.update();
+}
+function setObj(obj) { root = obj; scene.add(obj); fit(obj); msg.style.display = 'none'; }
+try {
+  if (ext === '.glb' || ext === '.gltf') { new GLTFLoader().load(url, g => setObj(g.scene), undefined, err => { msg.textContent = 'Failed to load 3D model'; }); }
+  else if (ext === '.obj') { new OBJLoader().load(url, o => setObj(o), undefined, () => { msg.textContent = 'Failed to load OBJ'; }); }
+  else if (ext === '.stl') { new STLLoader().load(url, g => { g.computeVertexNormals(); setObj(new THREE.Mesh(g, new THREE.MeshStandardMaterial({color:0x94a3b8,metalness:0.25,roughness:0.45}))); }, undefined, () => { msg.textContent = 'Failed to load STL'; }); }
+} catch (err) { msg.textContent = '3D viewer error: ' + err; }
+document.getElementById('rot').onclick = e => { controls.autoRotate = !controls.autoRotate; e.target.classList.toggle('on', controls.autoRotate); };
+document.getElementById('wire').onclick = e => { wire = !wire; e.target.classList.toggle('on', wire); if (root) root.traverse(c => { if (c.isMesh && c.material) c.material.wireframe = wire; }); };
+document.getElementById('rst').onclick = () => { if (root) fit(root); };
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+(function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, camera); })();
+<\/script></body></html>`;
+}
+function buildStageCard(title, kind, opts) {
+  const wrap = el('div', 'stage');
+  const bar = el('div', 'stage-bar');
+  bar.append(el('span', 'title', title));
+  const frame = el('iframe', 'stage-frame');
+  frame.sandbox = opts.sandbox || 'allow-scripts allow-forms allow-pointer-lock allow-modals';
+  if (opts.srcdoc !== undefined) frame.srcdoc = opts.srcdoc;
+  else if (opts.src) frame.src = opts.src;
+  let pre = null;
+  if (opts.code !== undefined) {
+    const bPrev = el('button', 'on', 'Preview'), bCode = el('button', '', 'Code');
+    pre = el('pre', 'stage-code'); pre.hidden = true; pre.append(el('code', '', opts.code));
+    bPrev.onclick = () => { bPrev.classList.add('on'); bCode.classList.remove('on'); frame.hidden = false; pre.hidden = true; };
+    bCode.onclick = () => { bCode.classList.add('on'); bPrev.classList.remove('on'); frame.hidden = true; pre.hidden = false; };
+    bar.append(bPrev, bCode);
+  }
+  const bTall = el('button', '', 'Expand');
+  bTall.onclick = () => { wrap.classList.toggle('tall'); bTall.textContent = wrap.classList.contains('tall') ? 'Compact' : 'Expand'; };
+  const bOpen = el('button', '', 'Open');
+  bOpen.onclick = () => {
+    if (opts.openUrl) { window.open(opts.openUrl, '_blank', 'noopener'); return; }
+    const blob = new Blob([opts.srcdoc || ''], {type: 'text/html;charset=utf-8'});
+    window.open(URL.createObjectURL(blob), '_blank', 'noopener');
+  };
+  bar.append(bTall, bOpen);
+  wrap.append(bar, frame);
+  if (pre) wrap.append(pre);
+  return wrap;
+}
+function renderMediaCard(m, removeOnError) {
+  const rel = m.rel || m.path || m.name || '';
+  const kind = mediaKind(m.mime, rel);
+  if (!kind || !rel) return null;
+  const url = mediaUrl(rel);
+  if (kind === 'html') {
+    return buildStageCard('Stage · ' + (m.name || normMediaPath(rel)), 'html', {src: url, openUrl: url, sandbox: 'allow-scripts allow-forms allow-pointer-lock'});
+  }
+  if (kind === '3d') {
+    const ext = (rel.match(MODEL3D_EXT_RE) || ['.glb'])[0];
+    const absUrl = new URL(url, location.origin).href;
+    return buildStageCard('3D Stage · ' + (m.name || normMediaPath(rel)), '3d', {srcdoc: make3DViewerHtml(absUrl, ext), openUrl: url, sandbox: 'allow-scripts'});
+  }
+  const card = el('div', 'media-card');
+  let player;
+  if (kind === 'video') {
+    player = el('video'); player.controls = true; player.preload = 'metadata'; player.src = url;
+  } else if (kind === 'audio') {
+    player = el('audio'); player.controls = true; player.preload = 'metadata'; player.src = url;
+  } else {
+    player = el('img'); player.src = url; player.alt = m.name || rel; player.loading = 'lazy';
+    player.onclick = () => window.open(url, '_blank', 'noopener');
+  }
+  if (removeOnError) player.onerror = () => card.remove();
+  const cap = el('div', 'media-cap');
+  cap.append(el('span', 'mono', m.name || normMediaPath(rel)));
+  const a = el('a', '', 'Open'); a.href = url; a.target = '_blank'; a.rel = 'noopener';
+  cap.append(a);
+  card.append(player, cap);
+  return card;
+}
+function extractMediaPaths(text) {
+  if (!text) return [];
+  const found = [], seen = new Set();
+  const re = /(?:`([^`\n]+)`|([A-Za-z0-9_./\\-]+\.(?:png|jpe?g|webp|gif|bmp|svg|mp4|mov|webm|mkv|avi|mp3|wav|m4a|aac|flac|ogg|opus|wma|html?|glb|gltf|obj|stl)))(?=[\s.,;:!?)'"\]]|$)/gi;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const raw = (m[1] || m[2] || '').trim();
+    if (!raw || /^https?:\/\//i.test(raw) || !MEDIA_EXT_RE.test(raw)) continue;
+    const norm = normMediaPath(raw);
+    if (!seen.has(norm)) { seen.add(norm); found.push(norm); }
+  }
+  return found;
+}
+
 // --- a small Markdown renderer (the text is escaped first) ---
 function inline(s) {
   const codes = [];
   s = esc(s).replace(/`([^`\n]+)`/g, (m, c) => { codes.push(c); return '\u0001' + (codes.length - 1) + '\u0001'; });
+  s = s.replace(/!\[([^\]\n]*)\]\(([^\s)]+)\)/g, (m, alt, src) => {
+    const kind = mediaKind('', src);
+    const url = esc(mediaUrl(src.replace(/&amp;/g, '&')));
+    if (kind === 'video') return `<video class="media-inline" controls preload="metadata" src="${url}"></video>`;
+    if (kind === 'audio') return `<audio class="media-inline" controls preload="metadata" src="${url}"></audio>`;
+    if (kind === 'image' || /^https?:\/\//i.test(src)) return `<img class="media-inline" src="${url}" alt="${alt}" loading="lazy" onclick="window.open(this.src,'_blank','noopener')">`;
+    return m;
+  });
   s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>').replace(/(^|[\s(])\*([^*\s][^*\n]*)\*/g, '$1<em>$2</em>')
-       .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+       .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+       .replace(/\[([^\]\n]+)\]\(([^\s)]+\.(?:png|jpe?g|webp|gif|bmp|mp4|mov|webm|mkv|avi|mp3|wav|m4a|aac|flac|ogg|opus|wma))\)/gi,
+                (m, lbl, src) => `<a href="${esc(mediaUrl(src.replace(/&amp;/g, '&')))}" target="_blank" rel="noopener">${lbl}</a>`);
   return s.replace(/\u0001(\d+)\u0001/g, (m, i) => '<code>' + codes[+i] + '</code>');
 }
-function md(src) {
+const STAGE_LANG_RE = /^(html|htm|svg|mermaid)$/i;
+function md(src, stages) {
   const lines = src.replace(/\r/g, '').split('\n'), out = [];
   let i = 0, para = [], list = null;
   const flushP = () => { if (para.length) { out.push('<p>' + para.map(inline).join('<br>') + '</p>'); para = []; } };
@@ -278,10 +453,19 @@ function md(src) {
     const l = lines[i];
     if (/^\s*```/.test(l)) {
       flushP(); flushL();
+      const lang = l.replace(/^\s*```/, '').trim().split(/\s+/)[0].toLowerCase();
       const body = [];
       for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) body.push(lines[i]);
+      const closed = i < lines.length && /^\s*```/.test(lines[i]);
       i++;
-      out.push('<pre><code>' + esc(body.join('\n')) + '</code></pre>');
+      const code = body.join('\n');
+      if (stages && closed && STAGE_LANG_RE.test(lang) && code.trim()) {
+        const idx = stages.length;
+        stages.push({kind: lang === 'htm' ? 'html' : lang, code});
+        out.push(`<div class="stage-slot" data-stage="${idx}"></div>`);
+      } else {
+        out.push('<pre><code>' + esc(code) + '</code></pre>');
+      }
       continue;
     }
     if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
@@ -343,8 +527,8 @@ function view(it) {
   if (it.type === 'user') {
     const b = el('div', 'user', it.text);
     if (it.media && it.media.length) {
-      const mr = el('div'); mr.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;margin-top:6px';
-      for (const m of it.media) mr.append(el('span', 'chip', mediaIcon(m.mime) + ' ' + (m.name || m.rel)));
+      const mr = el('div', 'media-box');
+      for (const m of it.media) mr.append(renderMediaCard(m, true) || el('span', 'chip', mediaIcon(m.mime) + ' ' + (m.name || m.rel)));
       b.append(mr);
     }
     if (it.route === 'hybrid' || it.route === 'claude') b.append(el('span', 'via', 'mix: steps marked [l] run on the local model, [c] in the cloud'));
@@ -354,8 +538,33 @@ function view(it) {
   } else if (it.type === 'assistant') {
     const a = el('div', 'assistant');
     if (it.who && it.who !== 'local') a.append(el('div', 'who', {codex: 'Codex', agy: 'Antigravity', codebuddy: 'CodeBuddy', tcloud: 'TClaude'}[it.who] || 'Claude'));
-    const body = el('div', 'md'); body.innerHTML = md(it.text || '');
-    a.append(body); w.append(a);
+    const stages = [];
+    const body = el('div', 'md'); body.innerHTML = md(it.text || '', stages);
+    for (const slot of body.querySelectorAll('.stage-slot[data-stage]')) {
+      const stg = stages[+slot.dataset.stage];
+      if (!stg) continue;
+      const label = {html: 'Stage · Interactive HTML', svg: 'Stage · SVG', mermaid: 'Stage · Diagram'}[stg.kind] || 'Stage';
+      slot.replaceWith(buildStageCard(label, stg.kind, {srcdoc: makeStageHtml(stg.kind, stg.code), code: stg.code}));
+    }
+    a.append(body);
+    const renderedInline = new Set();
+    for (const mel of body.querySelectorAll('img.media-inline, video.media-inline, audio.media-inline')) {
+      try { const p = new URL(mel.src, location.origin).searchParams.get('path'); if (p) renderedInline.add(normMediaPath(p)); } catch {}
+    }
+    const mr = el('div', 'media-box'), shown = new Set(renderedInline);
+    for (const m of (it.media || [])) {
+      const rel = normMediaPath(m.rel || m.path || '');
+      if (!rel || shown.has(rel)) continue;
+      const card = renderMediaCard(m, false);
+      if (card) { shown.add(rel); mr.append(card); }
+    }
+    for (const rel of extractMediaPaths(it.text || '')) {
+      if (shown.has(rel)) continue;
+      const card = renderMediaCard({rel, name: rel.split('/').pop()}, true);
+      if (card) { shown.add(rel); mr.append(card); }
+    }
+    if (mr.childNodes.length) a.append(mr);
+    w.append(a);
   } else if (it.type === 'think') {
     // a finished thought of a line or two is not worth a row; longer ones stay available, folded
     if (it.status !== 'running' && (it.text || '').trim().length < 240) { w.style.display = 'none'; return w; }
