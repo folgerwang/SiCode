@@ -132,3 +132,39 @@ generation from 11 to about 24 tok/s.
   `python -m wheel tags --platform-tag win_amd64 --remove`.
 - Shells started by Claude Code set `NoDefaultCurrentDirectoryInExePath`, so `cmd` there does not find a `.bat` in
   the current folder by bare name; use `.\name.bat`.
+
+## Cache fills off the trunk thread (2026-11-30, RTX 5090 machine)
+
+- Both GPU backends: a pass's cache fills are repacked by two extra threads while the pass runs and uploaded
+  without waiting (Vulkan: the transfer-only queue, buffers created with concurrent sharing; CUDA: the copy
+  stream). Until an upload has landed the CPU computes that expert (`fresh_`). Before, Vulkan repacked on one
+  thread and waited for the upload (about 1.2 s of a 6.3 s run), and CUDA made its compute stream wait for it.
+- Measured with a cold cache (`--no-stats`, 400 tokens, interleaved before/after runs): Vulkan 65-67 -> 75-77 and
+  52 -> 61 tok/s on two prompts, CUDA 54-56 -> 59 and 46 -> 50. After a 5,679-token prompt: Vulkan 36.6 -> 43.0,
+  CUDA 37.6 -> 40.7. These changes leave prompt reading as it was. With a warm cache
+  there are fewer fills, so expect less.
+- Runs minutes apart drift by 10% on this machine too: compare binaries in interleaved runs only.
+- The repack is RAM-bound: 16 threads brought it from 0.85 s to only 0.66 s; hiding it in the GPU waits is what
+  paid. It adds about 0.25 s to the CPU expert step (RAM contention, experts still in flight).
+- `QW_PROFILE=1` now also prints table-building, submit and end-of-pass time (Vulkan) and the end-of-pass time
+  (CUDA; `QW_PROFILE=2` waits before the output head so that only the head is timed).
+- Where the rest goes (Vulkan, 400 tokens): CPU experts about 3.3 s, GPU wait 1.8 s, tables 0.03 s, submit 0.1 s,
+  end of pass 0.1 s. The GPU wait is execution, not sync latency: about 25 dispatches per layer at 5-35 us each
+  (`QW_GPU_PROFILE=1`; `hc_down` 28 us, expert gate/up 35 us, `dn_qkv` 35 us, the vocabulary heads 0.4-0.7 ms).
+- CUDA is slower than Vulkan in generation because every kernel launch costs about 7 us on the trunk thread
+  (about 1 s per 400 tokens outside the MoE timers). `QW_GRAPH=1` gains only about 1.5%. `QW_DP4A=1` gains about
+  3% on Vulkan but quantizes activations to 8 bits and changes which drafts are accepted; both stay off.
+- Vulkan read prompts about 20% slower than CUDA (187 against 223 tok/s) because the sparse-attention block
+  selection worked directly in mapped host buffers: 5.3 s of 25 s for 5,679 tokens, 0.45 s once the layer input
+  is copied out and the mask is built in ordinary memory. Interleaved afterwards: Vulkan 225, CUDA 222 tok/s.
+  Do not read mapped Vulkan buffers repeatedly or modify them in place; copy.
+- In prompt reading the CPU expert step is 25 s of 30 s for 5,679 tokens: nearly every expert of a layer is
+  selected in a 512-token chunk, so about three quarters of them are computed on the CPU.
+- Windows "shared GPU memory" during a run is about 0.8 GB: the host-visible staging and readback buffers, not
+  spilled VRAM (dedicated use 29.45 of 31.8 GB).
+- In VRAM experts keep their GGUF quantization, except that Q8_0 parts are stored planar with f32 scales: 36
+  bytes per 32 weights against 34 in the file. f16 scales would shrink a slot by about 3%.
+- The header comment of `shaders/q4_matmul.comp` describes a shared-memory tile for X that the code does not
+  have (it reads X from the buffer in every lane).
+- `tests/check_gguf.py tiny vulkan` reports 0.0021-0.0022 against its 0.002 bound for n=90, split 3 and 45, with
+  and without these changes.

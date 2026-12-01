@@ -1338,6 +1338,7 @@ public:
 
         use_dp4a_ = std::getenv("QW_DP4A") != nullptr;
         use_graph_ = std::getenv("QW_GRAPH") != nullptr;
+        if (const char* ev = std::getenv("QW_PROFILE")) sync_head_ = std::atoi(ev) == 2;
         draft_ = w.has_mtp ? std::max(0, std::min(opt.draft, NT - 1)) : 0;
         if (const char* tp = std::getenv("QW_TRACE")) trace_ = std::fopen(tp, "ab");
 
@@ -1358,12 +1359,15 @@ public:
     }
 
     ~Qwen4Cuda() override {
+        if (filling_) fills_landed();  // the repack threads write into the staging buffer
         cudaDeviceSynchronize();
         std::fprintf(stderr, "[cuda] expert lookups: %llu on the GPU (cached), %llu on the CPU; %llu cache fills\n",
                      (unsigned long long)hits_, (unsigned long long)misses_, (unsigned long long)fills_);
         if (std::getenv("QW_PROFILE")) {
             std::fprintf(stderr, "[cuda] moe time: %.2fs waiting for the GPU, %.2fs CPU experts, %.2fs cache fills\n",
                          t_gpu_, t_cpu_, t_fill_);
+            std::fprintf(stderr, "[cuda] pass tail (output head and final wait): %.2fs trunk, %.2fs draft\n",
+                         t_tail_, t_mtail_);
         }
         save_stats();
         if (trace_) std::fclose(trace_);
@@ -1419,10 +1423,6 @@ public:
         CUDA_CHECK(cudaMemsetAsync(rec_state_, 0, rec_state_sz_, stream_));
         CUDA_CHECK(cudaMemsetAsync(ple_state_, 0, ple_state_sz_, stream_));
         if (draft_) CUDA_CHECK(cudaMemsetAsync(hlast_, 0, hlast_sz_, stream_));
-        if (fill_pending_) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream_, fill_done_, 0));
-            fill_pending_ = false;
-        }
         for (int i = 0; i < 20000 && cudaStreamQuery(stream_) == cudaErrorNotReady; i++) {}
         CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
@@ -1445,10 +1445,6 @@ public:
         CUDA_CHECK(cudaMemcpyAsync(rec_saved_, rec_state_, rec_state_sz_, cudaMemcpyDeviceToDevice, stream_));
         CUDA_CHECK(cudaMemcpyAsync(ple_saved_, ple_state_, ple_state_sz_, cudaMemcpyDeviceToDevice, stream_));
         if (draft_) CUDA_CHECK(cudaMemcpyAsync(hlast_saved_, hlast_, hlast_sz_, cudaMemcpyDeviceToDevice, stream_));
-        if (fill_pending_) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream_, fill_done_, 0));
-            fill_pending_ = false;
-        }
         for (int i = 0; i < 20000 && cudaStreamQuery(stream_) == cudaErrorNotReady; i++) {}
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         saved_pos_ = pos_;
@@ -1459,10 +1455,6 @@ public:
         CUDA_CHECK(cudaMemcpyAsync(rec_state_, rec_saved_, rec_state_sz_, cudaMemcpyDeviceToDevice, stream_));
         CUDA_CHECK(cudaMemcpyAsync(ple_state_, ple_saved_, ple_state_sz_, cudaMemcpyDeviceToDevice, stream_));
         if (draft_) CUDA_CHECK(cudaMemcpyAsync(hlast_, hlast_saved_, hlast_sz_, cudaMemcpyDeviceToDevice, stream_));
-        if (fill_pending_) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream_, fill_done_, 0));
-            fill_pending_ = false;
-        }
         for (int i = 0; i < 20000 && cudaStreamQuery(stream_) == cudaErrorNotReady; i++) {}
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         pos_ = saved_pos_;
@@ -1516,10 +1508,6 @@ public:
                 CUDA_CHECK(cudaMemcpyAsync(ple_state_,
                                            reinterpret_cast<uint8_t*>(ppad_) + (size_t)keep * c_.hc_dim() * 4,
                                            (size_t)ple_hist_ * c_.hc_dim() * 4, cudaMemcpyDeviceToDevice, stream_));
-            if (fill_pending_) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream_, fill_done_, 0));
-            fill_pending_ = false;
-        }
         for (int i = 0; i < 20000 && cudaStreamQuery(stream_) == cudaErrorNotReady; i++) {}
         CUDA_CHECK(cudaStreamSynchronize(stream_));
             pos_ = spec_pos0_ + keep;
@@ -1868,10 +1856,7 @@ private:
             CUDA_CHECK(cudaMemcpyAsync(nb[1] + (size_t)s * cap * per, vcache_ + (size_t)s * kv_cap_ * per,
                                        (size_t)kv_cap_ * per, cudaMemcpyDeviceToDevice, stream_));
         }
-        if (fill_pending_) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream_, fill_done_, 0));
-            fill_pending_ = false;
-        }
+        if (filling_) fills_landed();
         for (int i = 0; i < 20000 && cudaStreamQuery(stream_) == cudaErrorNotReady; i++) {}
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         dev_free(kcache_);
@@ -1957,6 +1942,7 @@ private:
             slot_bytes += slots_[k].size() * cls_size_[k];
         }
         where_.assign(n_keys(), {-1, -1});
+        fresh_.assign(n_keys(), 0);
         std::fprintf(stderr, "[cuda] expert cache: %zu slots = %.1f GB of VRAM (%.0f%% of %zu experts, %.1f GB); "
                              "%d CPU threads compute the rest from RAM\n",
                      n_slots, slot_bytes / 1073741824.0, 100.0 * n_slots / n_keys(), n_keys(), total / 1073741824.0,
@@ -2022,13 +2008,36 @@ private:
             if (heat(key) < heat(sl[v].key) + fill_margin()) return;
             where_[sl[v].key] = {-1, -1};
         }
-        if (staging_used + cls_size_[k] > STAGING) return;  // cap to single staging buffer (256 MB >= 64 experts)
+        if (staging_used + cls_size_[k] > STAGING) {  // cap to single staging buffer (256 MB >= 64 experts)
+            if (sl[v].key >= 0) where_[sl[v].key] = {k, v};
+            return;
+        }
         jobs.push_back({key, k, v, staging_used, cls_size_[k]});
+        fresh_[key] = 1;
         staging_used += cls_size_[k];
         sl[v].key = key;
         sl[v].tick = tick_;
         where_[key] = {k, v};
         fills_++;
+    }
+
+    // Starts the upload of the repacked cache fills on the copy stream.
+    void start_fill_copies() {
+        fill_job_.get();
+        for (const FillJob& fj : fill_jobs_) {
+            const Slot& sl = slots_[fj.cls][fj.slot];
+            CUDA_CHECK(cudaMemcpyAsync(sl.buf + sl.off, staging_ + fj.staging_off, fj.bytes, cudaMemcpyHostToDevice,
+                                       copy_stream_));
+        }
+        CUDA_CHECK(cudaEventRecord(fill_done_, copy_stream_));
+    }
+    // The cache fills planned before the last pass are in their slots (blocks until they are).
+    void fills_landed() {
+        if (fill_job_.valid()) start_fill_copies();
+        CUDA_CHECK(cudaEventSynchronize(fill_done_));
+        for (const FillJob& fj : fill_jobs_) fresh_[fj.key] = 0;
+        fill_jobs_.clear();
+        filling_ = false;
     }
 
     void load_stats() {
@@ -2346,6 +2355,10 @@ private:
         for (int i = 0; i < 20000 && cudaEventQuery(route_done_) == cudaErrorNotReady; i++) {}
         CUDA_CHECK(cudaEventSynchronize(route_done_));
         auto tp1 = std::chrono::steady_clock::now();
+        if (filling_) {
+            if (fill_job_.valid() && fill_repacked_.load(std::memory_order_acquire)) start_fill_copies();
+            if (!fill_job_.valid() && cudaEventQuery(fill_done_) == cudaSuccess) fills_landed();
+        }
 
         const uint32_t* sel = reinterpret_cast<const uint32_t*>(hsel_);
         if (trace_) {
@@ -2377,8 +2390,13 @@ private:
                 pending_.push_back(key);
                 continue;
             }
-            hits_ += per_[e].size();
             slots_[where_[key].first][where_[key].second].tick = tick_;
+            if (filling_ && fresh_[key]) {  // still on its way to the card: the CPU computes it this once
+                misses_ += per_[e].size();
+                cpu_experts_.push_back(e);
+                continue;
+            }
+            hits_ += per_[e].size();
             const uint64_t base = slot_addr(where_[key]);
             for (size_t i0 = 0; i0 < per_[e].size(); i0 += chunk) {
                 const uint32_t cnt = (uint32_t)std::min<size_t>(chunk, per_[e].size() - i0);
@@ -2395,10 +2413,6 @@ private:
 
         // GPU: upload entries + toks and launch cached experts right away so they overlap with CPU experts
         if (ne) {
-            if (fill_pending_) {
-                CUDA_CHECK(cudaStreamWaitEvent(stream_, fill_done_, 0));
-                fill_pending_ = false;
-            }
             CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(dtab_), htab_, ne * sizeof(ExpertEntry),
                                        cudaMemcpyHostToDevice, stream_));
             CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(dtab_ + htab_toks_), htab_ + htab_toks_,
@@ -2471,6 +2485,7 @@ private:
     }
 
     void forward_chunk(const int* tokens, int n, float* logits, bool spec) {
+        if (filling_) fills_landed();
         ensure_kv(pos_ + n);
         const int H = c_.hidden, HC = c_.hc_dim();
         float* hx = reinterpret_cast<float*>(hx_);
@@ -2511,17 +2526,21 @@ private:
             for (size_t i = 0; i < nf; i++)
                 if (where_[pending_[i]].first < 0) plan_fill(pending_[i], staging_used, fjobs);
             if (!fjobs.empty()) {
-                // Parallel CPU repack into pinned staging, then 1 async DMA copy per expert on copy_stream_
-                cpu_.parallel_for((int64_t)fjobs.size(), [&](int64_t b, int64_t e) {
-                    for (int64_t j = b; j < e; j++) write_expert(fjobs[j].key, staging_ + fjobs[j].staging_off);
+                // The repack into pinned staging (RAM-bound, like the CPU experts) runs on its own threads
+                // during the pass, whose trunk thread mostly waits for the GPU; moe() then starts one async DMA
+                // copy per expert on copy_stream_. Until those have landed the CPU computes these experts.
+                fill_jobs_ = std::move(fjobs);
+                fill_repacked_.store(false, std::memory_order_relaxed);
+                fill_job_ = std::async(std::launch::async, [this] {
+                    const auto& jobs = fill_jobs_;
+                    std::thread half([&] {
+                        for (size_t j = 1; j < jobs.size(); j += 2) write_expert(jobs[j].key, staging_ + jobs[j].staging_off);
+                    });
+                    for (size_t j = 0; j < jobs.size(); j += 2) write_expert(jobs[j].key, staging_ + jobs[j].staging_off);
+                    half.join();
+                    fill_repacked_.store(true, std::memory_order_release);
                 });
-                for (const FillJob& fj : fjobs) {
-                    const Slot& sl = slots_[fj.cls][fj.slot];
-                    CUDA_CHECK(cudaMemcpyAsync(sl.buf + sl.off, staging_ + fj.staging_off, fj.bytes,
-                                               cudaMemcpyHostToDevice, copy_stream_));
-                }
-                CUDA_CHECK(cudaEventRecord(fill_done_, copy_stream_));
-                fill_pending_ = true;
+                filling_ = true;
             }
             t_fill_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count();
             pending_.clear();
@@ -2584,18 +2603,17 @@ private:
         }
 
         const int n_out = spec ? n : 1;
+        if (sync_head_) CUDA_CHECK(cudaStreamSynchronize(stream_));
+        auto tt0 = std::chrono::steady_clock::now();
         if (logits) {
             hc_mix(hc_head_, x_ + (uint64_t)(n - n_out) * HC * 4, n_out);
             mat(output_, xn_, logits_, n_out, H);
             CUDA_CHECK(cudaMemcpyAsync(hlog_, reinterpret_cast<void*>(logits_), (size_t)c_.vocab * 4 * n_out,
                                        cudaMemcpyDeviceToHost, stream_));
         }
-        if (fill_pending_) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream_, fill_done_, 0));
-            fill_pending_ = false;
-        }
         for (int i = 0; i < 20000 && cudaStreamQuery(stream_) == cudaErrorNotReady; i++) {}
         CUDA_CHECK(cudaStreamSynchronize(stream_));
+        t_tail_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
         if (logits) std::memcpy(logits, hlog_, (size_t)c_.vocab * 4 * n_out);
         for (int l : deferred)
             qsa_.update(l, reinterpret_cast<const float*>(hqsa_ + (size_t)qsa_slot_[l] * NMAX * H * 4), n, pos_);
@@ -2603,6 +2621,7 @@ private:
     }
 
     void mtp_run(const int* toks, int n, int p0, float* logits, bool from_trunk, bool commit) {
+        if (filling_) fills_landed();
         ensure_kv(std::min(max_ctx_, p0 + n + 1));
         const int H = c_.hidden, HC = c_.hc_dim(), l = c_.n_layers;
         const CLayer& g = L_[l];
@@ -2675,18 +2694,17 @@ private:
             moe(l, n, mx_, false);
         }
 
+        if (sync_head_) CUDA_CHECK(cudaStreamSynchronize(stream_));
+        auto tt0 = std::chrono::steady_clock::now();
         if (logits) {
             hc_mix(mtp_head_, mx_ + (uint64_t)(n - 1) * HC * 4, 1);
             mat(output_, xn_, logits_, 1, H);
             CUDA_CHECK(cudaMemcpyAsync(hlog_, reinterpret_cast<void*>(logits_), (size_t)c_.vocab * 4,
                                        cudaMemcpyDeviceToHost, stream_));
         }
-        if (fill_pending_) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream_, fill_done_, 0));
-            fill_pending_ = false;
-        }
         for (int i = 0; i < 20000 && cudaStreamQuery(stream_) == cudaErrorNotReady; i++) {}
         CUDA_CHECK(cudaStreamSynchronize(stream_));
+        t_mtail_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
         if (logits) std::memcpy(logits, hlog_, (size_t)c_.vocab * 4);
         for (int dl : deferred)
             qsa_.update(dl, reinterpret_cast<const float*>(hqsa_ + (size_t)qsa_slot_[dl] * NMAX * H * 4), n, p0);
@@ -2739,7 +2757,12 @@ private:
     uint64_t d_attn_params_ = 0;
     AttnDynParams* h_attn_params_ = nullptr;
     uint64_t emb_ = 0, pkey_ = 0, pval_ = 0, pgated_ = 0, ppad_ = 0;
-    bool fill_pending_ = false, use_dp4a_ = false, use_graph_ = true, qx_valid_ = false;
+    std::vector<uint8_t> fresh_;        // per key: filled in this pass, upload not known to be finished
+    std::vector<FillJob> fill_jobs_;    // this pass's cache fills, until they have landed
+    bool filling_ = false;              // cache fills are being repacked or uploaded
+    std::future<void> fill_job_;        // the repack; valid until the upload has been started
+    std::atomic<bool> fill_repacked_{false};
+    bool use_dp4a_ = false, use_graph_ = true, qx_valid_ = false;
     uint64_t qx_x_ = 0;
     int qx_n_ = 0, qx_cols_ = 0, qx_stride_ = 0;
     std::unordered_map<uint64_t, cudaGraphExec_t> pre_moe_graphs_, shared_graphs_;
@@ -2777,6 +2800,8 @@ private:
     float fill_margin() const { return use_pred_ ? pred_margin_ : ema_ > 0 ? ema_margin_ : (float)FILL_MARGIN; }
     FILE* trace_ = nullptr;
     double t_gpu_ = 0, t_cpu_ = 0, t_fill_ = 0;
+    double t_tail_ = 0, t_mtail_ = 0;  // end of a trunk / draft pass: output head and the final wait
+    bool sync_head_ = false;           // QW_PROFILE=2: wait before the output head, so the tails time only it
     uint64_t tick_ = 0, hits_ = 0, misses_ = 0, fills_ = 0;
 };
 

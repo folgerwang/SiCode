@@ -156,7 +156,7 @@ VkDeviceSize expert_part_bytes(const gq::GMat& m) {
 class Qwen4Vulkan final : public Backend {
 public:
     Qwen4Vulkan(const Q4Config& c, const Q4Weights& w, int max_ctx, const VulkanOptions& opt)
-        : c_(c), w_(w), max_ctx_(max_ctx), opt_(opt), arena_(gpu_), up_(gpu_), cpu_(expert_threads(opt.threads)), qsa_(c, w, max_ctx, cpu_) {
+        : c_(c), w_(w), max_ctx_(max_ctx), opt_(opt), arena_(gpu_), up_(gpu_), fill_up_(gpu_), cpu_(expert_threads(opt.threads)), qsa_(c, w, max_ctx, cpu_) {
         if (c.head_dim != 256 || c.lin_k_dim != 128 || c.lin_v_dim != 128 || c.conv_kernel != 4 || c.hidden % 256 ||
             c.n_experts > 1024 || c.rope_dim > 256)
             throw std::runtime_error("model dimensions not supported by the Vulkan shaders");
@@ -216,11 +216,16 @@ public:
     }
 
     ~Qwen4Vulkan() override {
+        if (filling_) fills_landed();  // the repack thread writes into the staging buffer
         std::fprintf(stderr, "[vulkan] expert lookups: %llu on the GPU (cached), %llu on the CPU; %llu cache fills\n",
                      (unsigned long long)hits_, (unsigned long long)misses_, (unsigned long long)fills_);
         if (std::getenv("QW_PROFILE"))
         {
             std::fprintf(stderr, "[vulkan] moe time: %.2fs waiting for the GPU, %.2fs CPU experts, %.2fs cache fills\n", t_gpu_, t_cpu_, t_fill_);
+            std::fprintf(stderr, "[vulkan] of the CPU time: %.2fs tables, %.2fs submit; pass tail (output head and final wait) %.2fs\n",
+                         t_tab_, t_sub_, t_tail_);
+            std::fprintf(stderr, "[vulkan] outside the moe: %.2fs embeddings; sparse attention %.2fs GPU wait, %.2fs selection, %.2fs key update\n",
+                         t_emb_, t_qwait_, t_qsel_, t_qupd_);
             // the hit rate a cache of this size would have had with this session's hottest experts in it
             uint64_t best = 0, tot = 0, distinct = 0;
             for (size_t k = 0; k < slots_.size(); k++) {
@@ -358,6 +363,7 @@ private:
     Gpu gpu_;
     Arena arena_;
     Uploader up_;
+    Uploader fill_up_;                        // cache fills: repacked in parallel, uploaded without waiting
     ThreadPool cpu_;
     QsaIndexer qsa_;
 
@@ -432,6 +438,15 @@ private:
     Buf* htab_ = nullptr;                     // entries | toks | comb tables written by the CPU
     Buf* hcy_ = nullptr;                      // expert outputs computed on the CPU (CPU -> GPU)
     VkDeviceSize htab_toks_ = 0, htab_comb_ = 0;
+    std::vector<uint8_t> fresh_;              // per key: filled in this pass, upload not known to be finished
+    std::vector<int> fill_keys_;              // the keys with fresh_ set
+    bool filling_ = false;                    // cache fills are being repacked or uploaded (copy engine)
+    std::future<void> fill_job_;              // the repack; valid until the upload has been started
+    std::atomic<bool> fill_repacked_{false};
+    double t_tab_ = 0, t_sub_ = 0, t_tail_ = 0;
+    std::vector<float> qsa_x_;                // sparse attention: the layer input and the block mask, built in
+    std::vector<uint32_t> qsa_mask_;          // ordinary memory
+    double t_emb_ = 0,t_qwait_ = 0, t_qsel_ = 0, t_qupd_ = 0;  // embeddings; sparse attention: GPU wait, selection, key update  // parts of the CPU time, and the rest of a pass
     double t_gpu_ = 0, t_cpu_ = 0, t_fill_ = 0;  // seconds per stage of the MoE sync (QW_PROFILE)
     uint64_t tick_ = 0, hits_ = 0, misses_ = 0, fills_ = 0;
 
@@ -809,6 +824,7 @@ private:
             slot_bytes += slots_[k].size() * cls_size_[k];
         }
         where_.assign(n_keys(), {-1, -1});
+        fresh_.assign(n_keys(), 0);
         std::fprintf(stderr, "[vulkan] expert cache: %zu slots = %.1f GB of VRAM (%.0f%% of %zu experts, %.1f GB); "
                              "%d CPU threads compute the rest from RAM\n",
                      n_slots, slot_bytes / 1073741824.0, 100.0 * n_slots / n_keys(), n_keys(), total / 1073741824.0, cpu_.size());
@@ -859,8 +875,9 @@ private:
 
     // Moves `key` into the cache if it has been used more in this session than the least used cached expert of
     // its class (not counting slots touched in the current pass). Called between passes. The persisted counts
-    // only order the preload: what is hot depends on the conversation.
-    void try_fill(int key) {
+    // only order the preload: what is hot depends on the conversation. The slot's bytes are written later:
+    // the caller repacks all of a pass's fills on the thread pool and uploads them on the copy engine.
+    void try_fill(int key, std::vector<std::pair<int, uint8_t*>>& jobs) {
         const int k = L_[key / c_.n_experts].cls;
         auto& sl = slots_[k];
         int v = -1;
@@ -874,7 +891,13 @@ private:
             if (heat(key) < heat(sl[v].key) + fill_margin()) return;
             where_[sl[v].key] = {-1, -1};
         }
-        up_.put_fn({sl[v].buf, sl[v].off}, cls_size_[k], [&](void* d) { write_expert(key, (uint8_t*)d); });
+        uint8_t* d = fill_up_.reserve({sl[v].buf, sl[v].off}, cls_size_[k]);
+        if (!d) {  // staging buffer full: leave the slot as it is
+            if (sl[v].key >= 0) where_[sl[v].key] = {k, v};
+            return;
+        }
+        jobs.push_back({key, d});
+        fresh_[key] = 1;
         sl[v].key = key;
         sl[v].tick = tick_;
         where_[key] = {k, v};
@@ -1030,18 +1053,27 @@ private:
             gpu_.copy(xn_.b, xn_.off, hqsa_, ho, (VkDeviceSize)n * H * 4);
             if (qsa_.needs_select(l, pos, n)) {
                 gpu_.barrier();
+                auto ta0 = std::chrono::steady_clock::now();
                 gpu_.submit_wait();
-                const float* xn = (const float*)(hqsa_->map + ho);
+                auto ta1 = std::chrono::steady_clock::now();
+                t_qwait_ += std::chrono::duration<double>(ta1 - ta0).count();
+                // Work in ordinary memory: the mapped buffers are slow to read (the selection reads its
+                // input many times, and building the mask in place reads back write-combined memory).
+                qsa_x_.resize((size_t)n * H);
+                std::memcpy(qsa_x_.data(), hqsa_->map + ho, (size_t)n * H * 4);
+                const float* xn = qsa_x_.data();
                 std::vector<std::vector<int>> blocks;
                 qsa_.update(l, xn, n, pos);
                 qsa_.select(l, xn, n, pos, blocks);
-                uint32_t* mask = (uint32_t*)hmask_->map;
+                qsa_mask_.resize((size_t)n * mask_words_);
                 for (int t = 0; t < n; t++) {
-                    uint32_t* m = mask + (size_t)t * mask_words_;
+                    uint32_t* m = qsa_mask_.data() + (size_t)t * mask_words_;
                     // no selection for this token: every complete block is visible
                     std::fill(m, m + mask_words_, blocks[t].empty() ? 0xFFFFFFFFu : 0u);
                     for (int b : blocks[t]) m[b >> 5] |= 1u << (b & 31);
                 }
+                std::memcpy(hmask_->map, qsa_mask_.data(), qsa_mask_.size() * 4);
+                t_qsel_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta1).count();
                 gpu_.begin();
                 masked = true;
             } else {
@@ -1099,6 +1131,13 @@ private:
         auto tp0 = std::chrono::steady_clock::now();
         gpu_.submit_wait();
         auto tp1 = std::chrono::steady_clock::now();
+        if (filling_) {
+            if (fill_job_.valid() && fill_repacked_.load(std::memory_order_acquire)) {
+                fill_job_.get();
+                fill_up_.flush_async();
+            }
+            if (!fill_job_.valid() && gpu_.async_done()) fills_landed();
+        }
 
         // split the selections into cached (GPU) and other (CPU) experts, build the GPU tables
         const uint32_t* sel = (const uint32_t*)hsel_->map;
@@ -1130,8 +1169,13 @@ private:
                 pending_.push_back(key);
                 continue;
             }
-            hits_ += per_[e].size();
             slots_[where_[key].first][where_[key].second].tick = tick_;
+            if (filling_ && fresh_[key]) {  // still on its way to the card: the CPU computes it this once
+                misses_ += per_[e].size();
+                cpu_experts_.push_back(e);
+                continue;
+            }
+            hits_ += per_[e].size();
             const uint64_t base = slot_addr(where_[key]);
             for (size_t i0 = 0; i0 < per_[e].size(); i0 += chunk) {
                 const uint32_t cnt = (uint32_t)std::min<size_t>(chunk, per_[e].size() - i0);
@@ -1145,6 +1189,7 @@ private:
             }
         }
         const uint32_t gpu_rows = row;
+        auto tq1 = std::chrono::steady_clock::now();
 
         // GPU: shared expert + cached routed experts, submitted right away via submit_chain() so they run
         // in parallel while the CPU computes the uncached experts
@@ -1168,6 +1213,9 @@ private:
         }
         gpu_.barrier();
         gpu_.submit_chain();
+        auto tq2 = std::chrono::steady_clock::now();
+        t_tab_ += std::chrono::duration<double>(tq1 - tp1).count();
+        t_sub_ += std::chrono::duration<double>(tq2 - tq1).count();
 
         // CPU: the other experts, straight from the mapped weights; pack output to fp16 for 2x less PCIe traffic
         size_t rows_cpu = 0;
@@ -1229,7 +1277,20 @@ private:
 
     // One trunk pass over n tokens. logits: of the last token, or with `spec` (a speculative pass of at most
     // draft_ + 1 tokens, see forward_all) of every token, with per-token snapshots of the recurrent state.
+    // The cache fills planned before the last pass are in their slots (blocks until they are).
+    void fills_landed() {
+        if (fill_job_.valid()) {
+            fill_job_.get();
+            fill_up_.flush_async();
+        }
+        gpu_.async_wait();
+        for (int key : fill_keys_) fresh_[key] = 0;
+        fill_keys_.clear();
+        filling_ = false;
+    }
+
     void forward_chunk(const int* tokens, int n, float* logits, bool spec) {
+        if (filling_) fills_landed();
         ensure_kv(pos_ + n);
         const int H = c_.hidden, HC = c_.hc_dim();
         float* hx = (float*)hx_->map;
@@ -1239,6 +1300,7 @@ private:
             std::fwrite(h, 4, 3, trace_);
             std::fwrite(tokens, 4, (size_t)n, trace_);
         }
+        auto te0 = std::chrono::steady_clock::now();
         cpu_.parallel_for(n, [&](int64_t b, int64_t e) {
             for (int64_t t = b; t < e; t++) {
                 float* x = hx + (size_t)t * HC;
@@ -1247,6 +1309,7 @@ private:
                 if (ple_hist_) q4_ple_embed(c_, w_, toks_.data(), pos_ + (int)t, (float*)hemb_->map + (size_t)t * H);
             }
         }, 4);
+        t_emb_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count();
         if (use_pred_) {  // learn from the previous pass and rescore the experts
             auto tq0 = std::chrono::steady_clock::now();
             if (!pred_ready_) {
@@ -1267,8 +1330,25 @@ private:
             std::partial_sort(pending_.begin(), pending_.begin() + nf, pending_.end(),
                               [&](int a, int b) { return heat(a) != heat(b) ? heat(a) > heat(b) : a < b; });
             auto tf0 = std::chrono::steady_clock::now();
+            std::vector<std::pair<int, uint8_t*>> jobs;  // (key, staging memory)
             for (size_t i = 0; i < nf; i++)
-                if (where_[pending_[i]].first < 0) try_fill(pending_[i]);
+                if (where_[pending_[i]].first < 0) try_fill(pending_[i], jobs);
+            if (!jobs.empty()) {
+                // The repack (RAM-bound, like the CPU experts) runs on its own threads during the pass, whose
+                // trunk thread mostly waits for the GPU; moe() starts the upload once it is done. Until the
+                // upload has landed the CPU computes these experts.
+                for (auto& j : jobs) fill_keys_.push_back(j.first);
+                fill_repacked_.store(false, std::memory_order_relaxed);
+                fill_job_ = std::async(std::launch::async, [this, jobs = std::move(jobs)] {
+                    std::thread half([&] {
+                        for (size_t j = 1; j < jobs.size(); j += 2) write_expert(jobs[j].first, jobs[j].second);
+                    });
+                    for (size_t j = 0; j < jobs.size(); j += 2) write_expert(jobs[j].first, jobs[j].second);
+                    half.join();
+                    fill_repacked_.store(true, std::memory_order_release);
+                });
+                filling_ = true;
+            }
             t_fill_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count();
             pending_.clear();
         }
@@ -1302,10 +1382,14 @@ private:
             gpu_.copy(logits_.b, logits_.off, hlog_, 0, (VkDeviceSize)c_.vocab * 4 * n_out);
         }
         gpu_.barrier();
+        auto tt0 = std::chrono::steady_clock::now();
         gpu_.submit_wait();
+        t_tail_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
         if (logits) std::memcpy(logits, hlog_->map, (size_t)c_.vocab * 4 * n_out);
+        auto tu0 = std::chrono::steady_clock::now();
         for (int l : deferred)
             qsa_.update(l, (const float*)(hqsa_->map + (size_t)qsa_slot_[l] * NMAX * H * 4), n, pos_);
+        t_qupd_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tu0).count();
         pos_ += n;
     }
 
@@ -1314,6 +1398,7 @@ private:
     // last trunk pass (x_); otherwise (a further draft step, n == 1) the block's own previous output. commit:
     // row n-1 of the trunk pass becomes the new pending row. logits: of the last row (the token after toks[n-1]).
     void mtp_run(const int* toks, int n, int p0, float* logits, bool from_trunk, bool commit) {
+        if (filling_) fills_landed();
         ensure_kv(std::min(max_ctx_, p0 + n + 1));
         const int H = c_.hidden, HC = c_.hc_dim(), l = c_.n_layers;
         const GLayer& g = L_[l];

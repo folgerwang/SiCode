@@ -179,6 +179,13 @@ public:
         VK_CHECK(vkAllocateCommandBuffers(dev_, &cai, &cmd2_));
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VK_CHECK(vkCreateFence(dev_, &fci, nullptr, &fence_));
+        if (tqueue_ != VK_NULL_HANDLE) {
+            pci.queueFamilyIndex = tfam_;
+            VK_CHECK(vkCreateCommandPool(dev_, &pci, nullptr, &tpool_));
+            cai.commandPool = tpool_;
+            VK_CHECK(vkAllocateCommandBuffers(dev_, &cai, &tcmd_));
+            VK_CHECK(vkCreateFence(dev_, &fci, nullptr, &tfence_));
+        }
 
         timestamp_ns_ = props_.limits.timestampPeriod;
         profile_ = std::getenv("QW_GPU_PROFILE") != nullptr;
@@ -228,6 +235,8 @@ public:
         vkDestroyPipelineLayout(dev_, layout_, nullptr);
         vkDestroyFence(dev_, fence_, nullptr);
         vkDestroyCommandPool(dev_, pool_, nullptr);
+        if (tfence_) vkDestroyFence(dev_, tfence_, nullptr);
+        if (tpool_) vkDestroyCommandPool(dev_, tpool_, nullptr);
         vkDestroyDevice(dev_, nullptr);
         vkDestroyInstance(instance_, nullptr);
     }
@@ -259,6 +268,13 @@ public:
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        // the copy engine's queue family writes expert slots while the compute queue reads others
+        const uint32_t fams[2] = {qfam_, tfam_};
+        if (tfam_ != UINT32_MAX) {
+            bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            bci.queueFamilyIndexCount = 2;
+            bci.pQueueFamilyIndices = fams;
+        }
         VK_CHECK(vkCreateBuffer(dev_, &bci, nullptr, &b->buf));
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(dev_, b->buf, &req);
@@ -413,6 +429,38 @@ public:
         VK_CHECK(vkResetFences(dev_, 1, &fence_));
     }
 
+    // Copy-only submission on the transfer queue (the copy engine): returns without waiting, the copies run
+    // alongside the compute queue. async_done() polls, async_wait() blocks. Without such a queue the copies
+    // are finished on return. `src` must stay untouched until they are done.
+    void async_copies(Buf* src, const std::vector<std::pair<Buf*, VkBufferCopy>>& copies) {
+        if (tqueue_ == VK_NULL_HANDLE) { aux_copies(src, copies); return; }
+        async_wait();
+        VK_CHECK(vkResetCommandBuffer(tcmd_, 0));
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        VK_CHECK(vkBeginCommandBuffer(tcmd_, &bi));
+        for (auto& [dst, c] : copies) vkCmdCopyBuffer(tcmd_, src->buf, dst->buf, 1, &c);
+        VK_CHECK(vkEndCommandBuffer(tcmd_));
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &tcmd_;
+        VK_CHECK(vkQueueSubmit(tqueue_, 1, &si, tfence_));
+        async_busy_ = true;
+    }
+    bool async_done() {
+        if (async_busy_ && vkGetFenceStatus(dev_, tfence_) == VK_SUCCESS) {
+            VK_CHECK(vkResetFences(dev_, 1, &tfence_));
+            async_busy_ = false;
+        }
+        return !async_busy_;
+    }
+    void async_wait() {
+        if (!async_busy_) return;
+        VK_CHECK(vkWaitForFences(dev_, 1, &tfence_, VK_TRUE, UINT64_MAX));
+        VK_CHECK(vkResetFences(dev_, 1, &tfence_));
+        async_busy_ = false;
+    }
+
 private:
     uint32_t memory_type(uint32_t bits, Mem kind) const {
         int best = -1, best_score = -1;
@@ -488,6 +536,10 @@ private:
     bool coop_ = false, coop_fp8_ = false, dp4a_ = false;
     uint32_t tfam_ = UINT32_MAX;
     VkQueue tqueue_ = VK_NULL_HANDLE;
+    VkCommandPool tpool_ = VK_NULL_HANDLE;
+    VkCommandBuffer tcmd_ = VK_NULL_HANDLE;
+    VkFence tfence_ = VK_NULL_HANDLE;
+    bool async_busy_ = false;
 };
 
 // Sub-allocates device-local memory out of 1 GiB buffers.
@@ -539,6 +591,22 @@ public:
     void flush() {
         if (pending_.empty()) return;
         g_.aux_copies(staging_, pending_);
+        pending_.clear();
+        used_ = 0;
+    }
+    // Staging space for `size` bytes bound for `dst`, to be written by the caller before flush_async();
+    // nullptr when the staging buffer is full.
+    uint8_t* reserve(Ptr dst, VkDeviceSize size) {
+        if (used_ + size > STAGING) return nullptr;
+        pending_.push_back({dst.b, {used_, dst.off, size}});
+        used_ += size;
+        return staging_->map + used_ - size;
+    }
+    // Starts the pending copies without waiting (Gpu::async_copies). The staging buffer may not be reused
+    // before Gpu::async_wait() or async_done().
+    void flush_async() {
+        if (pending_.empty()) return;
+        g_.async_copies(staging_, pending_);
         pending_.clear();
         used_ = 0;
     }
