@@ -10,7 +10,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -38,7 +41,9 @@ uint64_t qw_system_free_vram(const char* device_name);  // vram_query.cpp: over 
 
 namespace {
 
-constexpr int NMAX = 1024;
+constexpr int NMAX = 8192;          // max tokens per forward chunk (streamed experts, see qwen4_vk.cpp)
+constexpr int NSMALL = 1024;        // max tokens per chunk when the CPU computes the uncached experts
+constexpr int STREAM_MIN = 1024;    // prompts from this many tokens are read with streamed experts
 constexpr int NT = 8;
 constexpr int GEMM_MIN = 9;
 constexpr int EXPERT_GEMM_MIN = 33;
@@ -1355,15 +1360,23 @@ public:
         upload_weights();
         alloc_state();
         setup_experts();
+        if (const char* ev = std::getenv("QW_STREAM_MIN")) stream_min_ = std::max(0, std::atoi(ev));  // 0 = off
+        if (const char* ev = std::getenv("QW_STREAM_CHUNK")) stream_chunk_ = std::max(1, std::min(NMAX, std::atoi(ev)));
+        if (const char* ev = std::getenv("QW_STREAM_THREADS")) stream_threads_ = std::max(1, std::atoi(ev));
         reset();
         warm_experts();
     }
 
     ~Qwen4Cuda() override {
         if (filling_) fills_landed();  // the repack threads write into the staging buffer
+        if (stream_thread_.joinable()) { stream_synced(INT_MAX); stream_thread_.join(); }
         cudaDeviceSynchronize();
         std::fprintf(stderr, "[cuda] expert lookups: %llu on the GPU (cached), %llu on the CPU; %llu cache fills\n",
                      (unsigned long long)hits_, (unsigned long long)misses_, (unsigned long long)fills_);
+        if (streamed_)
+            std::fprintf(stderr, "[cuda] prompt reading: %llu lookups on experts streamed to the GPU (%.1f GB sent); "
+                                 "%.2fs waiting for them, %.2fs giving the VRAM back to the cache\n",
+                         (unsigned long long)streamed_, stream_bytes_ / 1073741824.0, t_swait_, t_sback_);
         if (std::getenv("QW_PROFILE")) {
             std::fprintf(stderr, "[cuda] moe time: %.2fs waiting for the GPU, %.2fs CPU experts, %.2fs cache fills\n",
                          t_gpu_, t_cpu_, t_fill_);
@@ -1464,11 +1477,22 @@ public:
     void forward(const int* tokens, int n, float* logits) override {
         check_tokens(tokens, n);
         for (int done = 0; done < n;) {
-            const int m = std::min(NMAX, n - done), p0 = pos_;
-            forward_chunk(tokens + done, m, done + m == n ? logits : nullptr, false);
-            if (draft_) mtp_run(tokens + done, m, p0, nullptr, true, true);
+            const int rem = n - done, p0 = pos_;
+            bool stream = stream_min_ > 0 && rem >= stream_min_;
+            int m = std::min(stream ? stream_chunk_ : NSMALL, rem);
+            if (stream) {  // the largest chunk whose buffers the expert cache can lend
+                int cap = (m + NSMALL - 1) / NSMALL * NSMALL;
+                while (cap >= NSMALL && !stream_prepare(cap)) cap -= NSMALL;
+                stream = cap >= NSMALL;
+                m = std::min(stream ? cap : NSMALL, rem);
+            }
+            forward_chunk(tokens + done, m, done + m == n ? logits : nullptr, false, stream);
+            if (draft_)  // keep the draft block's KV cache in step
+                for (int o = 0; o < m; o += NSMALL)
+                    mtp_run(tokens + done + o, std::min(NSMALL, m - o), p0 + o, nullptr, true, true, o);
             done += m;
         }
+        if (sreg_[0] || sreg_[1] || acts_cap_ > NSMALL) stream_give_back();
     }
 
     int max_draft() const override { return draft_; }
@@ -1697,51 +1721,8 @@ private:
         mask_words_ = (max_blocks + 31) / 32;
         toks_.assign(max_ctx_, 0);
 
-        auto act = [&](size_t floats) { return arena_.alloc(floats * 4); };
-        x_ = act((size_t)NMAX * HC);
-        xnorm_ = act((size_t)NMAX * HC);
-        gate_ = act((size_t)NMAX * HC);
-        lo_ = act((size_t)NMAX * c_.hc_rank);
-        inj_ = act((size_t)NMAX * c_.hc);
-        xn_ = act((size_t)NMAX * H);
-        mix_ = act((size_t)NMAX * H);
-        qkv_ = act((size_t)NMAX * c_.conv_dim());
-        z_ = act((size_t)NMAX * c_.lin_value_dim());
-        a_ = act((size_t)NMAX * c_.lin_v_heads);
-        b_ = act((size_t)NMAX * c_.lin_v_heads);
-        core_ = act((size_t)NMAX * c_.lin_value_dim());
-        qg_ = act((size_t)NMAX * c_.n_heads * c_.head_dim * 2);
-        kb_ = act((size_t)NMAX * c_.n_kv_heads * c_.head_dim);
-        vb_ = act((size_t)NMAX * c_.n_kv_heads * c_.head_dim);
-        qo_ = act((size_t)NMAX * c_.n_heads * c_.head_dim);
-        att_ = act((size_t)NMAX * c_.n_heads * c_.head_dim);
-        part_ = act((size_t)ATT_PART_MAX * c_.n_heads * (c_.head_dim + 2));
-        sact_ = act((size_t)NMAX * c_.shared_inter);
-        sy_ = act((size_t)NMAX * H);
-        sgate_ = act(NMAX);
-        act_ = act((size_t)NMAX * TK * c_.moe_inter);
-        ey_ = act((size_t)NMAX * TK * H);
-        cy16_ = arena_.alloc((size_t)NMAX * TK * H * 2);
-        rlogits_ = act((size_t)NMAX * c_.n_experts);
-        selw_ = act((size_t)NMAX * TK);
-        comb_ = arena_.alloc((size_t)NMAX * TK * 4);
-        sel_ = arena_.alloc((size_t)NMAX * TK * 4);
+        alloc_acts(NSMALL);
         logits_ = arena_.alloc((size_t)c_.vocab * 4 * (draft_ + 1));
-        dmask_ = arena_.alloc((size_t)NMAX * mask_words_ * 4);
-        if (draft_) {
-            mx_ = act((size_t)NMAX * HC);
-            mh_ = act((size_t)NMAX * HC);
-            mcat_ = act((size_t)NMAX * HC * 2);
-            men_ = act((size_t)NMAX * H);
-            memb_ = act((size_t)NMAX * H);
-        }
-        if (ple_hist_) {
-            emb_ = act((size_t)NMAX * H);
-            pkey_ = act((size_t)NMAX * HC);
-            pval_ = act((size_t)NMAX * H);
-            pgated_ = act((size_t)NMAX * HC);
-            ppad_ = act((size_t)(NMAX + ple_hist_) * HC);
-        }
 
         const size_t max_qcols = (size_t)std::max({HC, 2 * H, c_.lin_value_dim(), c_.n_heads * c_.head_dim,
                                                    c_.shared_inter, c_.moe_inter});
@@ -1773,7 +1754,7 @@ private:
         rec_saved_ = dev_alloc(rec_state_sz_);
         ple_saved_ = dev_alloc(ple_state_sz_);
         if (draft_) {
-            hme_ = host_alloc((size_t)NMAX * H * 4);
+            hme_ = host_alloc((size_t)NSMALL * H * 4);
             hlast_sz_ = (size_t)HC * 4;
             hlast_ = dev_alloc(hlast_sz_);
             hlast_saved_ = dev_alloc(hlast_sz_);
@@ -1784,12 +1765,251 @@ private:
         hemb_ = host_alloc((size_t)NMAX * H * 4);
         hsel_ = host_alloc((size_t)NMAX * TK * 4);
         hxn_ = host_alloc((size_t)NMAX * H * 4);
-        hcy_ = host_alloc((size_t)NMAX * TK * H * 2);
+        hcy_ = host_alloc((size_t)NSMALL * TK * H * 2);
         htab_ = host_alloc(htab_comb_ + ne * 4);
         hlog_ = host_alloc((size_t)c_.vocab * 4 * (draft_ + 1));
         hqsa_ = host_alloc(std::max<size_t>((size_t)n_qsa * NMAX * H * 4, 256));
         hmask_ = host_alloc((size_t)NMAX * mask_words_ * 4);
         staging_ = host_alloc(STAGING);
+    }
+
+    // The per-token activations for chunks of up to `cap` tokens, laid out from `base` (0: only the size).
+    // Buffers that only the CPU-expert path and the draft block use stay at NSMALL rows.
+    size_t layout_acts(uint64_t base, int cap) {
+        const int H = c_.hidden, HC = c_.hc_dim(), TK = c_.top_k;
+        const size_t n = (size_t)cap, sm = (size_t)std::min(cap, NSMALL);
+        size_t off = 0;
+        auto bytes = [&](size_t b) {
+            const uint64_t p = base + off;
+            off += align256(b);
+            return p;
+        };
+        auto act = [&](size_t floats) { return bytes(floats * 4); };
+        x_ = act(n * HC);
+        xnorm_ = act(n * HC);
+        gate_ = act(n * HC);
+        lo_ = act(n * c_.hc_rank);
+        inj_ = act(n * c_.hc);
+        xn_ = act(n * H);
+        mix_ = act(n * H);
+        qkv_ = act(n * c_.conv_dim());
+        z_ = act(n * c_.lin_value_dim());
+        a_ = act(n * c_.lin_v_heads);
+        b_ = act(n * c_.lin_v_heads);
+        core_ = act(n * c_.lin_value_dim());
+        qg_ = act(n * c_.n_heads * c_.head_dim * 2);
+        kb_ = act(n * c_.n_kv_heads * c_.head_dim);
+        vb_ = act(n * c_.n_kv_heads * c_.head_dim);
+        qo_ = act(n * c_.n_heads * c_.head_dim);
+        att_ = act(n * c_.n_heads * c_.head_dim);
+        part_ = act(std::max<size_t>(ATT_PART_MAX, n) * c_.n_heads * (c_.head_dim + 2));
+        sact_ = act(n * c_.shared_inter);
+        sy_ = act(n * H);
+        sgate_ = act(n);
+        act_ = act(n * TK * c_.moe_inter);
+        ey_ = act(n * TK * H);
+        cy16_ = bytes(sm * TK * H * 2);
+        rlogits_ = act(n * c_.n_experts);
+        selw_ = act(n * TK);
+        comb_ = bytes(n * TK * 4);
+        sel_ = bytes(n * TK * 4);
+        dmask_ = bytes(n * mask_words_ * 4);
+        if (draft_) {
+            mx_ = act(sm * HC);
+            mh_ = act(sm * HC);
+            mcat_ = act(sm * HC * 2);
+            men_ = act(sm * H);
+            memb_ = act(sm * H);
+        }
+        if (ple_hist_) {
+            emb_ = act(n * H);
+            pkey_ = act(n * HC);
+            pval_ = act(n * H);
+            pgated_ = act(n * HC);
+            ppad_ = act((n + ple_hist_) * HC);
+        }
+        return off;
+    }
+    // (Re)allocates the activations; the device must be idle, and their contents are lost. The VRAM comes out
+    // of the expert cache when the card has none left. Captured graphs hold the old addresses.
+    void alloc_acts(int cap) {
+        if (acts_) dev_free(acts_);
+        acts_ = nullptr;
+        const size_t need = layout_acts(0, cap);
+        while (vram_left() < need && release_expert_chunk()) {}
+        while (!(acts_ = dev_alloc(need, true)))
+            if (!release_expert_chunk()) throw std::runtime_error("out of VRAM for the activations");
+        acts_size_ = need;
+        layout_acts(reinterpret_cast<uint64_t>(acts_), cap);
+        acts_cap_ = cap;
+        qx_valid_ = false;
+        for (auto* m : {&pre_moe_graphs_, &shared_graphs_}) {
+            for (auto& [k, g] : *m) cudaGraphExecDestroy(g);
+            m->clear();
+        }
+    }
+
+    // ---- long prompts: experts streamed to the card (see qwen4_vk.cpp for the reasoning) -----------
+    bool stream_prepare(int cap) {
+        if (sreg_[0] && sreg_[1] && acts_cap_ >= cap) return true;
+        size_t ss = 0, cache = 0;
+        for (int l = 0; l < c_.n_layers; l++) ss = std::max(ss, L_[l].slot_size);
+        for (size_t k = 0; k < slots_.size(); k++) cache += slots_[k].size() * cls_size_[k];
+        const size_t region = ss * c_.n_experts;
+        size_t need = (sreg_[0] ? 0 : region) + (sreg_[1] ? 0 : region);
+        if (acts_cap_ < cap) {
+            need += layout_acts(0, cap) - acts_size_;
+            layout_acts(reinterpret_cast<uint64_t>(acts_), acts_cap_);  // the size query moved the pointers
+        }
+        if (need > vram_left() + cache) return false;  // the caller tries a smaller chunk
+        borrowing_ = true;
+        if (acts_cap_ < cap) alloc_acts(cap);
+        for (uint8_t*& b : sreg_) {
+            if (b) continue;
+            while (vram_left() < region && release_expert_chunk()) {}
+            while (!(b = dev_alloc(region, true)))
+                if (!release_expert_chunk()) throw std::runtime_error("out of VRAM for the expert stream");
+        }
+        borrowing_ = false;
+        for (uint8_t*& b : sstage_)
+            if (!b) b = host_alloc(region);
+        return true;
+    }
+    void stream_begin() {
+        const int E = c_.n_experts, NL = c_.n_layers;
+        stream_list_.assign(NL, {});
+        stream_idx_.assign(L_.size() * E, -1);
+        for (int l = 0; l < NL; l++)
+            for (int e = 0; e < E; e++)
+                if (where_[l * E + e].first < 0) {
+                    stream_idx_[l * E + e] = (int)stream_list_[l].size();
+                    stream_list_[l].push_back(e);
+                }
+        stream_synced_ = stream_landed_ = -1;
+        stream_on_ = true;
+        stream_thread_ = std::thread([this] { stream_run(); });
+    }
+    // The stream thread: layer l is repacked into its pinned staging buffer, copied on the copy stream once the
+    // trunk has finished layer l - 2 (which used the same region), and layer l + 1 is repacked meanwhile.
+    void stream_run() {
+        const int NL = c_.n_layers, E = c_.n_experts;
+        std::vector<std::thread> workers;
+        auto repack = [&](int l) {
+            const std::vector<int>& list = stream_list_[l];
+            stream_next_.store(0);
+            const size_t nt = std::min<size_t>((size_t)stream_threads_, list.size());
+            for (size_t t = 0; t < nt; t++)
+                workers.emplace_back([this, l, E, &list] {
+                    uint8_t* dst = sstage_[l & 1];
+                    const size_t ss = L_[l].slot_size;
+                    for (size_t i; (i = stream_next_.fetch_add(1)) < list.size();)
+                        write_expert(l * E + list[i], dst + i * ss);
+                });
+        };
+        auto join = [&] {
+            for (auto& w : workers) w.join();
+            workers.clear();
+        };
+        repack(0);
+        for (int l = 0; l < NL; l++) {
+            join();
+            {
+                std::unique_lock<std::mutex> lk(stream_mu_);
+                stream_cv_.wait(lk, [&] { return stream_synced_ >= l - 1; });
+            }
+            const size_t bytes = stream_list_[l].size() * L_[l].slot_size;
+            if (bytes) cudaMemcpyAsync(sreg_[l & 1], sstage_[l & 1], bytes, cudaMemcpyHostToDevice, copy_stream_);
+            stream_bytes_ += bytes;
+            if (l + 1 < NL) repack(l + 1);
+            cudaStreamSynchronize(copy_stream_);
+            {
+                std::lock_guard<std::mutex> lk(stream_mu_);
+                stream_landed_ = l;
+            }
+            stream_cv_.notify_all();
+        }
+        join();
+    }
+    // The trunk has synced after routing layer l: everything of the layers before it has run.
+    void stream_synced(int l) {
+        {
+            std::lock_guard<std::mutex> lk(stream_mu_);
+            stream_synced_ = l;
+        }
+        stream_cv_.notify_all();
+    }
+    void stream_wait(int l) {
+        auto t0 = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> lk(stream_mu_);
+        stream_cv_.wait(lk, [&] { return stream_landed_ >= l; });
+        t_swait_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    void stream_end() {
+        stream_thread_.join();
+        stream_on_ = false;
+    }
+    // The prompt has been read: the regions and the large activations go, the cache buffers that were released
+    // for them come back and take the hottest experts that are not cached.
+    void stream_give_back() {
+        auto t0 = std::chrono::steady_clock::now();
+        for (uint8_t*& b : sreg_) {
+            if (b) dev_free(b);
+            b = nullptr;
+        }
+        if (acts_cap_ > NSMALL) alloc_acts(NSMALL);
+        for (auto [k, cnt] : borrowed_) {
+            const size_t size = cnt * cls_size_[k];
+            if (vram_left() < size) continue;
+            uint8_t* b = dev_alloc(size, true);
+            if (!b) continue;
+            for (size_t i = 0; i < cnt; i++) slots_[k].push_back({b, i * cls_size_[k], -1, 0});
+        }
+        borrowed_.clear();
+        std::vector<std::pair<int, int>> todo;  // (key, slot)
+        for (size_t k = 0; k < slots_.size(); k++) {
+            std::vector<int> empty, cand;
+            for (int i = 0; i < (int)slots_[k].size(); i++)
+                if (slots_[k][i].key < 0) empty.push_back(i);
+            if (empty.empty()) continue;
+            for (int key = 0; key < (int)n_keys(); key++)
+                if (L_[key / c_.n_experts].cls == (int)k && where_[key].first < 0) cand.push_back(key);
+            const size_t nf = std::min(empty.size(), cand.size());
+            std::partial_sort(cand.begin(), cand.begin() + nf, cand.end(), [&](int a, int b) {
+                if (heat(a) != heat(b)) return heat(a) > heat(b);
+                return usage_[a] != usage_[b] ? usage_[a] > usage_[b] : a < b;
+            });
+            for (size_t i = 0; i < nf; i++) {
+                slots_[k][empty[i]].key = cand[i];
+                where_[cand[i]] = {(int)k, empty[i]};
+                todo.push_back({cand[i], empty[i]});
+            }
+        }
+        // repacked on all threads straight into a pinned staging buffer, a buffer's worth at a time
+        uint8_t* st = sstage_[0];
+        size_t st_size = 0;
+        for (int l = 0; l < c_.n_layers; l++) st_size = std::max(st_size, L_[l].slot_size * c_.n_experts);
+        for (size_t i = 0; st && i < todo.size();) {
+            std::vector<size_t> offs;
+            size_t used = 0;
+            while (i + offs.size() < todo.size()) {
+                const size_t ss = L_[todo[i + offs.size()].first / c_.n_experts].slot_size;
+                if (used + ss > st_size) break;
+                offs.push_back(used);
+                used += ss;
+            }
+            cpu_.parallel_for((int64_t)offs.size(), [&](int64_t b, int64_t e) {
+                for (int64_t j = b; j < e; j++) write_expert(todo[i + j].first, st + offs[j]);
+            }, 1);
+            for (size_t j = 0; j < offs.size(); j++) {
+                const int key = todo[i + j].first;
+                const Slot& sl = slots_[where_[key].first][todo[i + j].second];
+                CUDA_CHECK(cudaMemcpyAsync(sl.buf + sl.off, st + offs[j], L_[key / c_.n_experts].slot_size,
+                                           cudaMemcpyHostToDevice, copy_stream_));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+            i += offs.size();
+        }
+        t_sback_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
 
     size_t n_keys() const { return L_.size() * c_.n_experts; }
@@ -1832,10 +2052,13 @@ private:
             if (slots_[i].size() > slots_[k].size()) k = i;
         if (slots_.empty() || slots_[k].empty()) return false;
         uint8_t* b = slots_[k].back().buf;
+        size_t cnt = 0;
         while (!slots_[k].empty() && slots_[k].back().buf == b) {
             if (slots_[k].back().key >= 0) where_[slots_[k].back().key] = {-1, -1};
             slots_[k].pop_back();
+            cnt++;
         }
+        if (borrowing_) borrowed_.push_back({(int)k, cnt});
         dev_free(b);
         return true;
     }
@@ -2356,6 +2579,9 @@ private:
         for (int i = 0; i < 20000 && cudaEventQuery(route_done_) == cudaErrorNotReady; i++) {}
         CUDA_CHECK(cudaEventSynchronize(route_done_));
         auto tp1 = std::chrono::steady_clock::now();
+        const bool st = stream_on_ && l < c_.n_layers;  // the uncached experts of this layer are streamed
+        if (st) stream_synced(l);
+        const uint64_t sbase = st ? reinterpret_cast<uint64_t>(sreg_[l & 1]) : 0;
         if (filling_) {
             if (fill_job_.valid() && fill_repacked_.load(std::memory_order_acquire)) start_fill_copies();
             if (!fill_job_.valid() && cudaEventQuery(fill_done_) == cudaSuccess) fills_landed();
@@ -2385,20 +2611,26 @@ private:
             recent_[key] += (uint32_t)per_[e].size();
             if (ema_ > 0) heat_[key] += (float)per_[e].size();
             if (use_pred_) pass_used_.push_back({key, (uint32_t)per_[e].size()});
+            uint64_t base;
             if (where_[key].first < 0) {
-                misses_ += per_[e].size();
-                cpu_experts_.push_back(e);
                 pending_.push_back(key);
-                continue;
+                if (!st) {
+                    misses_ += per_[e].size();
+                    cpu_experts_.push_back(e);
+                    continue;
+                }
+                streamed_ += per_[e].size();
+                base = sbase + (uint64_t)stream_idx_[key] * g.slot_size;
+            } else {
+                slots_[where_[key].first][where_[key].second].tick = tick_;
+                if (filling_ && fresh_[key]) {  // still on its way to the card: the CPU computes it this once
+                    misses_ += per_[e].size();
+                    cpu_experts_.push_back(e);
+                    continue;
+                }
+                hits_ += per_[e].size();
+                base = slot_addr(where_[key]);
             }
-            slots_[where_[key].first][where_[key].second].tick = tick_;
-            if (filling_ && fresh_[key]) {  // still on its way to the card: the CPU computes it this once
-                misses_ += per_[e].size();
-                cpu_experts_.push_back(e);
-                continue;
-            }
-            hits_ += per_[e].size();
-            const uint64_t base = slot_addr(where_[key]);
             for (size_t i0 = 0; i0 < per_[e].size(); i0 += chunk) {
                 const uint32_t cnt = (uint32_t)std::min<size_t>(chunk, per_[e].size() - i0);
                 ent[ne++] = {base, row, cnt};
@@ -2411,6 +2643,7 @@ private:
             }
         }
         const uint32_t gpu_rows = row;
+        if (st) stream_wait(l);
 
         // GPU: upload entries + toks and launch cached experts right away so they overlap with CPU experts
         if (ne) {
@@ -2485,7 +2718,7 @@ private:
             H, c_.hc, TK, gpu_rows);
     }
 
-    void forward_chunk(const int* tokens, int n, float* logits, bool spec) {
+    void forward_chunk(const int* tokens, int n, float* logits, bool spec, bool stream = false) {
         if (filling_) fills_landed();
         ensure_kv(pos_ + n);
         const int H = c_.hidden, HC = c_.hc_dim();
@@ -2549,6 +2782,10 @@ private:
         if (use_pred_ && !pass_used_.empty()) {
             pred_job_ = std::async(std::launch::async, [this, used = std::move(pass_used_)] { pred_.step(used); });
             pass_used_.clear();
+        }
+        if (stream) {  // the copy stream is the expert stream's for this pass
+            if (filling_) fills_landed();
+            stream_begin();
         }
         tick_++;
         if (ema_ > 0) {
@@ -2615,13 +2852,15 @@ private:
         for (int i = 0; i < 20000 && cudaStreamQuery(stream_) == cudaErrorNotReady; i++) {}
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         t_tail_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
+        if (stream) stream_end();
         if (logits) std::memcpy(logits, hlog_, (size_t)c_.vocab * 4 * n_out);
         for (int l : deferred)
             qsa_.update(l, reinterpret_cast<const float*>(hqsa_ + (size_t)qsa_slot_[l] * NMAX * H * 4), n, pos_);
         pos_ += n;
     }
 
-    void mtp_run(const int* toks, int n, int p0, float* logits, bool from_trunk, bool commit) {
+    // x_off: the rows are a part of a longer trunk pass, starting at its row x_off.
+    void mtp_run(const int* toks, int n, int p0, float* logits, bool from_trunk, bool commit, int x_off = 0) {
         if (filling_) fills_landed();
         ensure_kv(std::min(max_ctx_, p0 + n + 1));
         const int H = c_.hidden, HC = c_.hc_dim(), l = c_.n_layers;
@@ -2632,7 +2871,10 @@ private:
         }, 16);
 
         CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(memb_), hme_, (size_t)n * H * 4, cudaMemcpyHostToDevice, stream_));
-        if (from_trunk) {
+        if (from_trunk && x_off > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(mh_), reinterpret_cast<uint8_t*>(x_) + (size_t)(x_off - 1) * HC * 4,
+                                       (size_t)n * HC * 4, cudaMemcpyDeviceToDevice, stream_));
+        } else if (from_trunk) {
             CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(mh_), hlast_, (size_t)HC * 4, cudaMemcpyDeviceToDevice, stream_));
             if (n > 1)
                 CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(mh_) + (size_t)HC * 4, reinterpret_cast<void*>(x_),
@@ -2642,7 +2884,7 @@ private:
                                        cudaMemcpyDeviceToDevice, stream_));
         }
         if (commit)
-            CUDA_CHECK(cudaMemcpyAsync(hlast_, reinterpret_cast<uint8_t*>(x_) + (size_t)(n - 1) * HC * 4, (size_t)HC * 4,
+            CUDA_CHECK(cudaMemcpyAsync(hlast_, reinterpret_cast<uint8_t*>(x_) + (size_t)(x_off + n - 1) * HC * 4, (size_t)HC * 4,
                                        cudaMemcpyDeviceToDevice, stream_));
 
         std::vector<int> deferred;
@@ -2802,6 +3044,24 @@ private:
     FILE* trace_ = nullptr;
     double t_gpu_ = 0, t_cpu_ = 0, t_fill_ = 0;
     double t_tail_ = 0, t_mtail_ = 0;  // end of a trunk / draft pass: output head and the final wait
+    // Long prompts (stream_prepare .. stream_give_back), as in qwen4_vk.cpp
+    int stream_min_ = STREAM_MIN, stream_chunk_ = NMAX, stream_threads_ = 12;
+    uint8_t* acts_ = nullptr;                    // the activations, sized for acts_cap_ tokens
+    size_t acts_size_ = 0;
+    int acts_cap_ = 0;
+    uint8_t* sreg_[2] = {nullptr, nullptr};    // VRAM regions, layer l uses sreg_[l & 1]
+    uint8_t* sstage_[2] = {nullptr, nullptr};    // their pinned staging buffers
+    bool borrowing_ = false, stream_on_ = false;
+    std::vector<std::pair<int, size_t>> borrowed_;
+    std::vector<std::vector<int>> stream_list_;
+    std::vector<int> stream_idx_;
+    std::thread stream_thread_;
+    std::atomic<size_t> stream_next_{0};
+    std::mutex stream_mu_;
+    std::condition_variable stream_cv_;
+    int stream_synced_ = -1, stream_landed_ = -1;
+    uint64_t streamed_ = 0, stream_bytes_ = 0;
+    double t_swait_ = 0, t_sback_ = 0;
     bool sync_head_ = false;           // QW_PROFILE=2: wait before the output head, so the tails time only it
     uint64_t tick_ = 0, hits_ = 0, misses_ = 0, fills_ = 0;
 };

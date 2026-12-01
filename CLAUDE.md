@@ -192,3 +192,82 @@ generation from 11 to about 24 tok/s.
   of the 32 banks. The GEMM shaders are about 0.25 s of 25 s of prompt reading, so this was not pursued.
 - A test binary can be built beside a running SiCode session with a second build folder
   (`cmake -S . -B build2 -DQW_VULKAN=ON -DQW_CUDA=ON`): the session keeps `build/Release/qwen.exe` open.
+
+## Streamed experts for long prompts (2026-11-30, RTX 4090 machine, Vulkan and CUDA, not committed)
+
+- Prompts of 1,024 tokens or more are read in chunks of up to 4,096 tokens (`NMAX`; the CPU-expert path keeps
+  1,024, `NSMALL`). All uncached experts of a layer are repacked by 12 threads and copied on the copy engine
+  into one of two VRAM regions while the trunk is on the layer before (`stream_run` in `src/qwen4_vk.cpp`).
+  `QW_STREAM_MIN` (0 = off), `QW_STREAM_CHUNK`, `QW_STREAM_THREADS`.
+- The regions (2 x 1.5 GB) and the larger activations (about 2 GB more at 4,096 tokens) are borrowed from the
+  expert cache for the duration of `forward()`, then the cache buffers come back and are refilled with the
+  hottest uncached experts (about 0.7 s). Generation after a long prompt measured the same as before.
+- Measured, interleaved, cold cache: 6,957 tokens 191 -> 505 tok/s; 3,599 tokens 181-212 -> 503-520; 2,425
+  tokens 173-179 -> 438-464; 1,273 tokens 153-157 -> 256-258; 655 tokens equal (about 142). A streamed chunk
+  costs about 4.5-5 s whatever it holds (62 GB repacked and sent), so it breaks even near 650 tokens.
+- Why chunk size matters: the CPU needs about 11 us per token and expert, streaming an expert costs about
+  0.2 ms once. With 2,048-token chunks the same prompt read at 377 tok/s.
+- Raw rates: copy to the card 24-25 GB/s (compute queue or copy engine), repack on 16 threads 11.5 GB/s.
+- At 4,096 tokens the GPU is the limit (about 7.5 s of 13.8 s for 6,957 tokens; the trunk waited only 0.4 s
+  for experts). Also left: the draft block's experts still go through the CPU path in 1,024-row pieces, and
+  the sparse-attention selection took 1.8 s against 0.8 s with small chunks.
+- Tests: `QW_STREAM_MIN=8 python tests/check_gguf.py ...` forces the path on both models and both GPU backends
+  (tiny: same figures as without; real model: all within the 0.5 bound).
+- Later the same day: `NMAX` is 8,192 and the chunk is the largest the expert cache can lend buffers for
+  (stepping down by 1,024). 6,957 tokens in one chunk: Vulkan 604-620 tok/s, CUDA 607-621 (CUDA without
+  streaming 139). 8,050 tokens 619-627, 4,794 tokens 585.
+- Where the 11.5 s for 6,957 tokens go now (Vulkan): 7.7 s GPU, spread out (sparse attention 1.7 s, expert
+  GEMMs 1.8 s, `dn_qkv` 0.9 s, the DeltaNet recurrence 0.9 s), 1.7 s sparse-attention selection on the CPU and
+  its sync, 0.9 s the draft block's experts on the CPU, 0.9 s giving VRAM back. The transfer is no longer a limit
+  (the trunk waits 0.02-0.4 s for experts).
+- `QW_ARENA=1` (Vulkan only): all experts once more in host-visible memory in slot layout, so the stream is a
+  plain copy with no repack. 74.6 GB of host-visible Vulkan memory is accepted by the driver. Off by default:
+  27 s more at start, generation measured slower (27 against 35 tok/s), and no gain from about 2,000 tokens
+  (472 against 474 tok/s at 2,425; 627 against 619 at 8,050). It helps short streamed prompts only (655 tokens
+  142 -> 184 tok/s, 1,273 tokens 257 -> 347).
+- The draft block's experts are streamed after the trunk pass only if all its uncached ones fit one region;
+  with the Q8_0 draft head they do not, so they stay on the CPU path (Vulkan; CUDA never streams them).
+- Not ported from Strata: integer tensor-core expert kernels for prompt reading, block selection for sparse
+  attention on the GPU, one graph per pass with a spinning GPU kernel instead of a host wait per layer
+  (generation), the GPU reading a share of the missed experts in generation, drafting from repeats of the
+  context, large pages and pinned spinning workers.
+
+## Strata, read from its source (commit 8db8753 of 2026-11-28) and run here on 2026-11-30
+
+- Run on this machine with the owner's permission, once: release engine 0.1.70 (Windows, CUDA 13, checksum
+  verified), pack made from our GGUF files with its `iq_pack.py --compat-bf16`, its MTP head, stock options
+  (`--spec 4 --spec-min-p 0.5 --kv int8 --kv-resident 32768 --prefill auto`, 262,144 context, all experts in
+  RAM), temperature 0, thinking off, same prompts as our runs, about 3.7 GB of VRAM held by other programs.
+  Cache 4,109 experts (12.0 GB; ours 3,650), 1.25 GB of VRAM left free.
+- Generation, 400 tokens: 62-72 tok/s (ours 40-46); 4,096-token coding answer 84-85 (ours 50-51); after a
+  7K prompt 66-70 (ours 32-35).
+- Prompt reading: 667 tokens 525-661 tok/s (ours 142), 1,285 tokens 1,076-1,105 (257), 1,855 tokens
+  1,329-1,348 (367), 2,437 tokens 1,444-1,470 (438-464), 3,611 tokens 1,565-1,615 (503-520), 4,806 tokens
+  1,644-1,674 (437-439), 6,957 tokens 1,549-1,605 (505). It chose one chunk of up to 29,952 tokens and a
+  512-slot ring, and reported the link at 26.9 GB/s.
+- An identical prompt sent again is served from its conversation cache (7 tokens read).
+- It loads all experts into RAM in 45 s (71.7 GiB at 4.9 GiB/s) and was ready in about 36 s on a later start
+  with the files cached; our engine is ready in 9 s.
+
+- The 38 tok/s above is out of date. Its standard run of 2026-11-20 for UD-Q4_K_XL on a dedicated RTX 3090
+  (Threadripper PRO 3945WX, Linux, `--spec 4`, int8 K/V, 131K context, warm cache, temperature 1.0, thinking
+  on): generation 65-69 tok/s, prompt reading 1,384 tok/s at 4K and 2,899 at 16K. An RTX 5090 that also drives
+  the display, Windows: 66-81 tok/s and 916 / 2,043 tok/s at 2.7K / 14.7K. No UD-Q4_K_XL figure on a 4090.
+- Prompt reading: chunks up to 8,192 tokens (32,768 on cards over 16.5 GB), VRAM borrowed from the expert cache
+  as here. Experts sit in RAM in the format the GPU reads, in memory registered with `cudaHostRegister`, so
+  the copy is DMA with no repack; they pass through a ring of slots (about 0.5-1.5 GB) in a fixed order over
+  all layers. Expert kernels in prompt reading are int8 tensor-core (`mma.sync`), block selection for sparse
+  attention runs on the GPU, the K/V cache is int8. Below 1,024 tokens only routed experts are staged and the
+  CPU takes those few tokens route to.
+- Generation: one CUDA graph per verify window; per layer the GPU writes the routing to mapped host memory and
+  a kernel spins on a flag until the CPU has answered (no host sync call in the layer loop). The GPU also
+  reads a share of each layer's missed experts over PCIe (0.55 by default for GGUF-format packs, tuned at run
+  time). Large pages, pinned worker threads that spin, one per physical core. Drafts: MTP up to 3 tokens, plus
+  repeats of the context of up to 12 tokens (code edits 6-14% faster), chosen by measured cost per window.
+  Cache: 96 swaps every 4 rounds by decayed counts, started from a usage profile; 700 MB VRAM reserve.
+- Its own figures: a decode window runs at 35-40% of the memory-bandwidth bound; CPU expert 32-37 us on a fast
+  box; cache sized to 0 MB free on Windows is 7 times slower.
+- Quality against Q8_0 (same top token): UD-Q4_K_XL 93.1%, UD-IQ4_XS 88.9%, IQ3_S 87.7%, IQ3_XXS 84.5%,
+  Q2_0 80.6%.
+- Tried there and left off: extra slots refilled with predicted experts, overlapping the drafter with the
+  verify pass (7% slower), batched DMA submission (no gain).

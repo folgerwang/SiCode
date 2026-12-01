@@ -213,6 +213,7 @@ public:
     }
     bool coop() const { return coop_; }
     bool dp4a() const { return dp4a_; }
+    bool copy_engine() const { return tqueue_ != VK_NULL_HANDLE; }  // async_copies() really is asynchronous
 
     ~Gpu() {
         if (!dev_) return;
