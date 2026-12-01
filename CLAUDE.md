@@ -168,3 +168,27 @@ generation from 11 to about 24 tok/s.
   have (it reads X from the buffer in every lane).
 - `tests/check_gguf.py tiny vulkan` reports 0.0021-0.0022 against its 0.002 bound for n=90, split 3 and 45, with
   and without these changes.
+
+## Shader review (2026-11-30, RTX 5090, driver 610.88)
+
+- The card and SDK are Vulkan 1.4 (device 1.4.341); the engine asks for 1.3 and glslc targets vulkan1.3. Nothing
+  in 1.4 changes compute throughput, so the version is not a lever.
+- Shapes: hidden 2560, 4 residual streams (hc dim 10240), hc rank 320, 512 experts (top 10, inter 640, gate/up
+  Q4_K, down Q5_1 in layer 0), vocab 248,320. `QW_PROFILE=1` prints them (Vulkan).
+- Decode-path matmuls already run at the card's memory bandwidth: `dn_qkv` (10240x2560 q8, 26 MB) 36 us, `dn_z`
+  22 us, `dn_out` 26 us, the vocabulary head (636 MB) 0.45 ms for one token and 0.72 ms for four: 700-1,400 GB/s.
+  Shader logic cannot make those faster; only smaller weights could.
+- `hc_down` (320x10240 q8) was the exception at about 117 GB/s: 320 rows missed the 256-row limit of the wide
+  shader and ran as 40 workgroups whose lanes walk 20 steps in series. `WIDE_ROWS = 512` moves it and the router
+  (512x2560) to one workgroup per row: `hc_down` 28.8 -> 15.3 us, router 12.7 -> 9.3 us, GPU wait -9.5% on Vulkan
+  and about -20% on CUDA (both measured while a second engine held most of the VRAM, so tok/s moved only 1.5%).
+- The time `QW_GPU_PROFILE` gives `q4_moe_combine_hc` (15 us) includes the two host-to-device copies recorded
+  before it.
+- Left alone: fusing `q4_hc_combine` / the MoE combine with the next `q4_hc_norm` would save two dispatches per
+  layer (about 9 us of 330 us).
+- Shared-memory banks: the decode shaders keep their sums in registers and use shared memory only for 8-entry
+  reductions, so bank conflicts cannot matter there. The tensor-core GEMM (prompt reading only) pads its tiles
+  (row stride 40 half floats, 68 floats). By arithmetic, not measurement, its tile-fill stores still fall into 8
+  of the 32 banks. The GEMM shaders are about 0.25 s of 25 s of prompt reading, so this was not pursued.
+- A test binary can be built beside a running SiCode session with a second build folder
+  (`cmake -S . -B build2 -DQW_VULKAN=ON -DQW_CUDA=ON`): the session keeps `build/Release/qwen.exe` open.

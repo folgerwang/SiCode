@@ -44,6 +44,7 @@ constexpr int GEMM_MIN = 9;
 constexpr int EXPERT_GEMM_MIN = 33;
 constexpr int ATT_PART_MAX = 2048;
 constexpr int MAX_FILLS = 64;
+constexpr int WIDE_ROWS = 512;       // one block per row for few-row matrices over a wide input (see qwen4_vk.cpp)
 constexpr uint32_t FILL_MARGIN = 2;
 constexpr int KV_START = 16384;
 constexpr size_t VRAM_MARGIN = 2048ull << 20;
@@ -2076,7 +2077,7 @@ private:
                     m.w, 0, 0, 0, x, y, 0, 0, 0, 0, m.rows, m.cols, n, x_stride, m.rows, post, post_scale);
         } else if (use_dp4a_ && m.q8 && n <= NT) {
             ensure_qx(x, n, m.cols, x_stride);
-            if (m.rows <= 256 && m.cols >= 2048) {
+            if (m.rows <= WIDE_ROWS && m.cols >= 2048) {
                 q4_matmul_wide_q8_dp4a_kernel<<<m.rows, 256, 0, stream_>>>(
                     m.w, m.s, reinterpret_cast<const int8_t*>(xq_), reinterpret_cast<const float*>(xs_), y,
                     m.rows, m.cols, n, m.rows, post, post_scale);
@@ -2086,7 +2087,7 @@ private:
                     m.w, m.s, 0, 0, reinterpret_cast<const int8_t*>(xq_), reinterpret_cast<const float*>(xs_), y, 0, 0,
                     0, 0, m.rows, m.cols, n, m.rows, post, post_scale);
             }
-        } else if (m.rows <= 256 && m.cols >= 2048) {
+        } else if (m.rows <= WIDE_ROWS && m.cols >= 2048) {
             dim3 grid(m.rows, groups(n, NT));
             if (m.q8)
                 q4_matmul_wide_kernel<Codec::Q8><<<grid, 256, 0, stream_>>>(

@@ -47,6 +47,10 @@ constexpr int NT = 8;               // tokens per matvec pass (matches q4_matmul
 constexpr int GEMM_MIN = 9;         // dense matrices use the tiled GEMM from this many tokens
 constexpr int EXPERT_GEMM_MIN = 33; // grouped experts use the tiled GEMM from this many tokens
 constexpr int ATT_PART_MAX = 2048;  // max (tokens x key splits) for split-K attention scratch
+// Few-row matrices over a wide input (hc_down 320 x 10240, router 512 x 2560, alpha/beta, hc_inject) take the
+// "wide" shader: one workgroup per row. In the default one, 8 rows share a workgroup and each lane walks
+// cols / 512 steps in series, which left hc_down at 29 us against 15 us (router 12.7 -> 9.3 us).
+constexpr int WIDE_ROWS = 512;
 constexpr int MAX_FILLS = 64;        // cache fills per forward pass (each is a CPU repack + upload)
 constexpr uint32_t FILL_MARGIN = 2; // session uses an expert needs over the cached one it replaces
 // VRAM budget for cached experts when the driver cannot say how much VRAM is really free (see vram_query.cpp).
@@ -828,6 +832,20 @@ private:
         std::fprintf(stderr, "[vulkan] expert cache: %zu slots = %.1f GB of VRAM (%.0f%% of %zu experts, %.1f GB); "
                              "%d CPU threads compute the rest from RAM\n",
                      n_slots, slot_bytes / 1073741824.0, 100.0 * n_slots / n_keys(), n_keys(), total / 1073741824.0, cpu_.size());
+        if (std::getenv("QW_PROFILE")) {  // the shapes behind the per-shader times of QW_GPU_PROFILE
+            auto sh = [](const char* name, const GM& m) {
+                std::fprintf(stderr, " %s %dx%d %s", name, m.rows, m.cols, m.q8 ? "q8" : "f32");
+            };
+            const GLayer& g = L_[0];
+            std::fprintf(stderr, "[vulkan] hidden %d, hc %d, experts %d (top %d, inter %d, %s/%s), vocab %d; layer 0:",
+                         c_.hidden, c_.hc, c_.n_experts, c_.top_k, c_.moe_inter, gtype_name(w_.layers[0].ex_gate.type),
+                         gtype_name(w_.layers[0].ex_down.type), c_.vocab);
+            sh("hc_down", g.hc_attn.down); sh("hc_up", g.hc_attn.up); sh("hc_inject", g.hc_attn.inject);
+            sh("router", g.router); sh("sgate", g.sgate); sh("sh_gate", g.sh_gate); sh("sh_down", g.sh_down);
+            sh("qkv", g.qkv); sh("z", g.z); sh("alpha", g.alpha); sh("out", g.out); sh("q", g.q); sh("o", g.o);
+            sh("lm_head", output_);
+            std::fprintf(stderr, "\n");
+        }
         preload();
     }
 
@@ -941,11 +959,11 @@ private:
             ensure_qx(x, n, m.cols, x_stride);
             PcMatDp4a pd{m.w.addr(), m.s.addr(), 0, 0, xq_.addr(), xs_.addr(), y, (uint32_t)m.rows, (uint32_t)m.cols,
                          (uint32_t)n, (uint32_t)m.rows, post, post_scale};
-            if (m.rows <= 256 && m.cols >= 2048)
+            if (m.rows <= WIDE_ROWS && m.cols >= 2048)
                 gpu_.dispatch("q4_matmul_wide_dp4a", pd, (uint32_t)m.rows, 1, 1, label);
             else
                 gpu_.dispatch("q4_matmul_dp4a", pd, groups(m.rows, 8), 1, 1, label);
-        } else if (m.rows <= 256 && m.cols >= 2048) {
+        } else if (m.rows <= WIDE_ROWS && m.cols >= 2048) {
             gpu_.dispatch(m.q8 ? "q4_matmul_wide_q8" : "q4_matmul_wide_f32", pc, (uint32_t)m.rows, groups(n, NT), 1, label);
         } else
             gpu_.dispatch(m.q8 ? "q4_matmul_q8" : "q4_matmul_f32", pc, groups(m.rows, 8), groups(n, NT), 1, label);
