@@ -7,17 +7,21 @@ JSON and one server-sent event stream; every request needs the token from the UR
 import base64
 import difflib
 import json
+import mimetypes
 import os
 import queue
+import re
 import secrets
 import socket
 import string
+import subprocess
+import sys
 import threading
 import time
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__, planners, sysinfo
 from .router_ml import PROVIDER_COST, RuntimeRouterML
@@ -237,6 +241,9 @@ class Web:
         self.engine_lock = threading.Lock()
         self._ctx = threading.local()
         self.active = {}          # task_id -> run context dict (supports concurrent projects)
+        self.sim_procs = {}       # task_id -> {"proc": Popen, "cmd": str, "url": str, "logs": str}
+        # previewed workspace pages get their own token: it opens /preview/ only, never the API
+        self.preview_token = secrets.token_urlsafe(16)
         self.subs = []            # event queues of the connected pages
         self.tasks = {}
         self.engine = None
@@ -245,12 +252,14 @@ class Web:
         self.run_id = 0           # incremented on each run and on force-stop so stale threads cannot clobber state
         self.waiting = {}         # approval item id -> [threading.Event, answer]
         self.client = self.anthropic = None
-        self.usage = {"in": 0, "out": 0, "cache_read": 0, "local": 0, "cloud_est": 0, "cost_usd": 0.0, "tok_per_min": 0.0}
+        self.usage = {"in": 0, "out": 0, "cache_read": 0, "local": 0, "cloud_est": 0, "cost_usd": 0.0, "tok_per_min": 0.0, "local_tok_s": 0.0}
         self._usage_t0 = time.time()
         self.ml = RuntimeRouterML()
         self._fallback_ctx = {"task": None, "ws": None, "stop": False, "cmd_item": None,
                               "tool_item": None, "sub": False, "by": "", "planner_chat": None, "monitor_chat": None}
         cfg = load_config()
+        if cfg.get("backend") in ("vulkan", "cuda", "cpu"):
+            self.a.backend = cfg["backend"]
         self.enabled_planners = dict(cfg.get("enabled_planners") or {})
         for k in planners.PLANNERS:
             if k not in self.enabled_planners:
@@ -395,7 +404,8 @@ class Web:
                               "installed": k in avail, "enabled": bool(self.enabled_planners.get(k, False)),
                               "usage": eff_usage.get(k, {"used": 0, "used_5h": 0, "used_24h": 0, "quota_left": 100.0})}
                              for k, v in planners.PLANNERS.items()], "default_workspace": os.path.realpath(self.a.dir),
-                "engine": bool(e), "ctx": e.ctx if e else 0,
+                "engine": bool(e), "ctx": e.ctx if e else 0, "backend": self.a.backend,
+                "preview_token": self.preview_token,
                 "ctx_used": e.ctx_used if e and self.local_open else 0, "ctx_task": self.engine_task,
                 "usage": self.usage,
                 "tasks": [t.head() for t in sorted(self.tasks.values(), key=lambda t: -t.created)]}
@@ -406,6 +416,8 @@ class Web:
         c = e.cache if e else None
         return {"ram": sysinfo.ram(), "vram": sysinfo.vram(),
                 "engine_ram": sysinfo.process_ram(e.proc.pid) if e else None,
+                "local_tok_s": self.usage.get("local_tok_s", 0.0),
+                "backend": self.a.backend,
                 "cache": {"last": c["last"], "all": c["hits"] / (c["hits"] + c["misses"]), "cached": c["cached"],
                           "experts": c["experts"]} if c and c["hits"] + c["misses"] else None}
 
@@ -586,7 +598,10 @@ class Web:
                     self.on_result(data)
                 elif kind == "stats":
                     self.usage["local"] += data["gen_tokens"]
+                    if data.get("gen_tokens", 0) > 0 and data.get("gen_tps", 0) > 0:
+                        self.usage["local_tok_s"] = round(data["gen_tps"], 1)
                     self.push_state()
+                    self.send({"op": "sys", "sys": self.sys()})
 
             def _run_watchdog():
                 done_ev = threading.Event()
@@ -1260,6 +1275,110 @@ class Web:
                 self.active.pop(tid, None)
         self.push_state()
 
+    def _sim_defaults(self, ws_root):
+        suggested_cmd, suggested_file = "", ""
+        pkg = os.path.join(ws_root, "package.json")
+        if os.path.isfile(pkg):
+            try:
+                with open(pkg, encoding="utf-8", errors="replace") as f:
+                    scripts = (json.load(f).get("scripts") or {})
+                if "dev" in scripts:
+                    suggested_cmd = "npm run dev"
+                elif "start" in scripts:
+                    suggested_cmd = "npm start"
+            except (OSError, ValueError):
+                pass
+        for rel in ("index.html", "dist/index.html", "public/index.html",
+                    "docs/neon_vector_arena.html", "docs/vulkan_shader_architecture.html"):
+            if os.path.isfile(os.path.join(ws_root, rel)):
+                suggested_file = rel
+                break
+        if not suggested_file and os.path.isdir(os.path.join(ws_root, "docs")):
+            for fn in sorted(os.listdir(os.path.join(ws_root, "docs"))):
+                if fn.endswith(".html"):
+                    suggested_file = "docs/" + fn
+                    break
+        if not suggested_cmd and suggested_file:
+            # -u: the "Serving HTTP on ... port N" line must reach the pipe at once, the port is read from it
+            suggested_cmd = f'"{sys.executable}" -u -m http.server 0 --bind 127.0.0.1'
+        return suggested_cmd, suggested_file
+
+    def sim_stop_all(self):
+        from .tools import _kill_tree
+        with self.lock:
+            procs = [e["proc"] for e in self.sim_procs.values() if e["proc"].poll() is None]
+        for proc in procs:
+            _kill_tree(proc.pid)
+
+    def sim_status(self, task_id):
+        t = self.tasks.get(task_id)
+        if not t:
+            return {"error": "no such task"}
+        sug_cmd, sug_file = self._sim_defaults(t.workspace)
+        with self.lock:
+            entry = self.sim_procs.get(task_id)
+            if not entry:
+                return {"running": False, "cmd": "", "url": "", "logs": "",
+                        "suggested_cmd": sug_cmd, "suggested_file": sug_file}
+            running = entry["proc"].poll() is None
+            return {"running": running, "cmd": entry["cmd"], "url": entry["url"],
+                    "logs": entry["logs"][-6000:], "suggested_cmd": sug_cmd, "suggested_file": sug_file}
+
+    def sim_stop(self, task_id):
+        with self.lock:
+            entry = self.sim_procs.get(task_id)
+            if entry and entry["proc"].poll() is None:
+                from .tools import _kill_tree
+                _kill_tree(entry["proc"].pid)
+        return self.sim_status(task_id)
+
+    def sim_start(self, task_id, cmd):
+        t = self.tasks.get(task_id)
+        if not t:
+            return {"error": "no such task"}
+        cmd = (cmd or "").strip()
+        sug_cmd, sug_file = self._sim_defaults(t.workspace)
+        if not cmd:
+            cmd = sug_cmd
+        if not cmd:
+            return {"error": "no command specified"}
+        # the built-in static server serves the folder: open the suggested page, not a directory listing
+        start_path = sug_file if "http.server" in cmd and sug_file != "index.html" else ""
+        self.sim_stop(task_id)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        kw = {"shell": True, "cwd": t.workspace, "stdin": subprocess.DEVNULL,
+              "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
+        if os.name == "nt":
+            kw["creationflags"] = flags
+        else:
+            kw["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **kw)
+        entry = {"proc": proc, "cmd": cmd, "url": "", "path": start_path, "logs": f"$ {cmd}\n"}
+        with self.lock:
+            self.sim_procs[task_id] = entry
+
+        def _reader():
+            ansi = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+            url_re = re.compile(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d+[^\s\"'<>]*")
+            http_srv_re = re.compile(r"Serving HTTP on .*? port (\d+)")
+            try:
+                for raw in iter(proc.stdout.readline, b""):
+                    line = ansi.sub("", raw.decode("utf-8", errors="replace"))
+                    with self.lock:
+                        entry["logs"] = (entry["logs"] + line)[-12000:]
+                        if not entry["url"]:
+                            m2 = http_srv_re.search(line)
+                            m = url_re.search(line)
+                            if m2:
+                                entry["url"] = f"http://127.0.0.1:{m2.group(1)}/" + entry["path"]
+                            elif m:
+                                entry["url"] = m.group(0).rstrip(").,;").replace("0.0.0.0", "127.0.0.1")
+            except Exception:
+                pass
+
+        threading.Thread(target=_reader, daemon=True).start()
+        return self.sim_status(task_id)
+
     # --- what the page asks for ---
 
     def api(self, path, q, body):
@@ -1272,12 +1391,33 @@ class Web:
                 self.push_state()
                 self.send({"op": "sys", "sys": self.sys()})
             return {"ok": True, "unloaded": unloaded}
+        if path == "/api/backend":
+            b = str(body.get("backend") or "").strip().lower()
+            if b not in ("vulkan", "cuda", "cpu"):
+                return {"error": "unknown backend"}
+            changed = b != self.a.backend
+            self.a.backend = b
+            try:
+                save_config(backend=b)
+            except OSError:
+                pass
+            if changed and self.engine is not None:
+                self.unload_engine()
+            self.push_state()
+            self.send({"op": "sys", "sys": self.sys()})
+            return {"ok": True, "backend": b}
         if path == "/api/check-update":
             from . import updater
             return updater.check_update()
         if path == "/api/update":
             from . import updater
             return updater.apply_update(body.get("wheel_url"))
+        if path == "/api/sim-status":
+            return self.sim_status(q.get("task", "") or body.get("task", ""))
+        if path == "/api/sim-start":
+            return self.sim_start(body.get("task", ""), body.get("cmd", ""))
+        if path == "/api/sim-stop":
+            return self.sim_stop(body.get("task", ""))
         if path == "/api/task":
             t = self.tasks.get(q.get("id", ""))
             if not t:
@@ -1611,6 +1751,28 @@ def make_handler(web, token):
             if u.path in ("/", "/index.html"):
                 with open(PAGE, "rb") as f:
                     return self.reply(200, f.read(), "text/html; charset=utf-8")
+            if u.path.startswith("/preview/"):
+                # /preview/<preview token>/<task>/<path in the workspace>
+                host = (self.headers.get("Host") or "").split(":")[0]
+                parts = unquote(u.path[len("/preview/"):]).split("/", 2)
+                if host not in ("127.0.0.1", "localhost") or len(parts) < 2 or \
+                        not secrets.compare_digest(parts[0], web.preview_token):
+                    return self.reply(403, {"error": "not allowed"})
+                rel = parts[2] if len(parts) > 2 else ""
+                t = web.tasks.get(parts[1])
+                if not t:
+                    return self.reply(404, {"error": "no such task"})
+                root = os.path.realpath(t.workspace)
+                target = os.path.realpath(os.path.join(root, rel or "index.html"))
+                if os.path.isdir(target):
+                    target = os.path.join(target, "index.html")
+                if not target.startswith(root + os.sep) or not os.path.isfile(target):
+                    return self.reply(404, {"error": "file not found"})
+                ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
+                if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+                    ctype += "; charset=utf-8"
+                with open(target, "rb") as f:
+                    return self.reply(200, f.read(), ctype)
             if not self.allowed(q):
                 return self.reply(403, {"error": "open the address SiCode printed when it started (it carries the "
                                                  "access token)"})
@@ -1767,5 +1929,6 @@ def serve(a):
     except KeyboardInterrupt:
         pass
     finally:
+        web.sim_stop_all()
         if web.engine:
             web.engine.close()

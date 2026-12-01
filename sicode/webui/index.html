@@ -72,6 +72,17 @@ button.danger:hover:not(:disabled) { background: rgba(190, 40, 40, .08); }
 #main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 #head { padding: 12px 24px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 12px; min-height: 52px; }
 #head h2 { font-size: 16.5px; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#worksplit { flex: 1; min-height: 0; display: flex; }
+#worksplit.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+#chatpane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+#simpane { flex: 1; min-width: 0; min-height: 0; display: none; flex-direction: column; background: var(--bg); }
+#worksplit.sim #chatpane { display: none; }
+#worksplit.sim #simpane, #worksplit.split #simpane { display: flex; }
+#worksplit.split #simpane { border-left: 1px solid var(--line); }
+#simbar { display: flex; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--card); flex-wrap: wrap; }
+#simbar input { border: 1px solid var(--line); border-radius: 6px; background: var(--bg); padding: 4px 8px; font-size: 12px; color: var(--text); min-width: 0; }
+#simlogs { margin: 0; padding: 8px 12px; max-height: 150px; overflow: auto; background: #14120f; color: #dcd6ca; font: 11.5px/1.4 var(--mono); border-bottom: 1px solid var(--line); white-space: pre-wrap; }
+#simframe { flex: 1; width: 100%; border: 0; background: #fff; min-height: 0; }
 .chip { font-size: 12px; border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; color: var(--dim);
   max-width: 340px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: none; }
 #scroll { flex: 1; overflow-y: auto; padding: 22px 24px 8px; }
@@ -199,6 +210,7 @@ dialog input[type=text], dialog input[type=password], dialog select { width: 100
   <div class="g" id="g-ram" title="Physical memory in use on this computer"><span>RAM</span><div class="bar"><i></i></div><b>-</b></div>
   <div class="g" id="g-vram" title="GPU memory in use, by every program"><span>VRAM</span><div class="bar"><i></i></div><b>-</b></div>
   <div class="g" id="g-cache" title="Share of expert lookups served from VRAM instead of computed on the CPU"><span>VRAM cache rate</span><div class="bar good"><i></i></div><b>-</b></div>
+  <div class="g" id="g-toks" style="cursor:pointer" title="Local model speed · Click to switch between Vulkan and CUDA"><span>Local speed</span><b>-</b></div>
 </div>
 <aside id="side">
   <header><h1>SiCode</h1><span id="ver"></span></header>
@@ -208,26 +220,51 @@ dialog input[type=text], dialog input[type=password], dialog select { width: 100
 </aside>
 
 <main id="main">
-  <div id="head"><h2 id="title"></h2><span class="chip" id="tasktime" title="Time spent on this task" hidden></span><button class="chip" id="folder" title="Working folder"></button></div>
-  <div id="scroll"><div id="feed"></div></div>
-  <div id="compose">
-    <div id="box">
-      <textarea id="text" rows="1" placeholder="Describe a task, or ask about this folder (paste or drop images, videos or audio)"></textarea>
-      <div id="mediaprev" style="display:none;flex-wrap:wrap;gap:6px;padding:0 12px 6px"></div>
-      <div id="bar">
-        <button id="attach" class="ghost" title="Attach image, video or audio">+ Media</button>
-        <input type="file" id="mediafile" accept="image/*,video/*,audio/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.wma" multiple hidden>
-        <select id="mode" title="Permissions"></select>
-        <div id="alloc" title="Cloud AI share for this project (0% = Local only, 100% = Cloud only & unload local model)" style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--dim);margin-left:4px">
-          <span>Cloud</span><input type="range" id="cloudmix" min="0" max="100" step="5" value="10" style="width:96px;accent-color:var(--accent)"><b id="cloudmixv" style="color:var(--text);min-width:34px">10%</b><span id="allocmode" class="dim"></span>
+  <div id="head">
+    <h2 id="title"></h2>
+    <div class="seg" id="maintabs" title="Switch between Chat, Split (both at once), and App Simulation">
+      <button data-tab="chat" class="on">Chat</button>
+      <button data-tab="split">Split</button>
+      <button data-tab="sim">App Sim</button>
+    </div>
+    <span class="chip" id="tasktime" title="Time spent on this task" hidden></span>
+    <button class="chip" id="folder" title="Working folder"></button>
+  </div>
+  <div id="worksplit">
+    <div id="chatpane">
+      <div id="scroll"><div id="feed"></div></div>
+      <div id="compose">
+        <div id="box">
+          <textarea id="text" rows="1" placeholder="Describe a task, or ask about this folder (paste or drop images, videos or audio)"></textarea>
+          <div id="mediaprev" style="display:none;flex-wrap:wrap;gap:6px;padding:0 12px 6px"></div>
+          <div id="bar">
+            <button id="attach" class="ghost" title="Attach image, video or audio">+ Media</button>
+            <input type="file" id="mediafile" accept="image/*,video/*,audio/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.wma" multiple hidden>
+            <select id="mode" title="Permissions"></select>
+            <div id="alloc" title="Cloud AI share for this project (0% = Local only, 100% = Cloud only & unload local model)" style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--dim);margin-left:4px">
+              <span>Cloud</span><input type="range" id="cloudmix" min="0" max="100" step="5" value="10" style="width:96px;accent-color:var(--accent)"><b id="cloudmixv" style="color:var(--text);min-width:34px">10%</b><span id="allocmode" class="dim"></span>
+            </div>
+            <span class="sp"></span>
+            <button id="restart" title="Force stop if running and re-run the last request" hidden>Restart</button>
+            <button id="forcestop" class="danger" title="Force stop the stuck task and reset the worker" hidden>Force Stop</button>
+            <button id="send" class="primary">Send</button>
+          </div>
         </div>
-        <span class="sp"></span>
-        <button id="restart" title="Force stop if running and re-run the last request" hidden>Restart</button>
-        <button id="forcestop" class="danger" title="Force stop the stuck task and reset the worker" hidden>Force Stop</button>
-        <button id="send" class="primary">Send</button>
+        <div id="hint">Enter sends, Shift+Enter adds a line. @path attaches a file; Alt+V / Ctrl+V pastes image, video or audio.</div>
       </div>
     </div>
-    <div id="hint">Enter sends, Shift+Enter adds a line. @path attaches a file; Alt+V / Ctrl+V pastes image, video or audio.</div>
+    <div id="simpane">
+      <div id="simbar">
+        <input id="simcmd" class="mono" style="width:175px" placeholder="npm run dev" title="Dev server command to run in this workspace">
+        <button id="simrun" class="primary">Run</button>
+        <input id="simurl" class="mono" style="flex:1;min-width:140px" placeholder="Preview URL or workspace HTML path (e.g. index.html)">
+        <button id="simgo">Reload</button>
+        <button id="simlogbtn" class="ghost">Logs</button>
+        <button id="simpop" class="ghost" title="Open simulation in a new tab">↗</button>
+      </div>
+      <pre id="simlogs" hidden></pre>
+      <iframe id="simframe" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-pointer-lock"></iframe>
+    </div>
   </div>
 </main>
 
@@ -866,7 +903,18 @@ function renderSys(y) {
     'Expert lookups served from VRAM instead of computed on the CPU\nLast reply: ' + (c.last === null ? 'n/a' : (100 * c.last).toFixed(1) + '%') +
     '\nSince the model was loaded: ' + (100 * c.all).toFixed(1) + '%\nExperts held in VRAM: ' + c.cached.toLocaleString() + ' of ' + c.experts.toLocaleString());
   else gauge('g-cache', null, '-', 'Share of expert lookups served from VRAM instead of computed on the CPU\nShown after the first reply of the local model');
+  const toks = document.querySelector('#g-toks b');
+  if (toks) {
+    const be = (y.backend || 'vulkan').toLowerCase();
+    toks.textContent = (y.local_tok_s ? y.local_tok_s.toFixed(1) + ' tok/s · ' : '') + be.toUpperCase() + ' ⇄';
+  }
 }
+$('g-toks').onclick = async () => {
+  if (anyBusy()) return;
+  const curBe = ((lastSys && lastSys.backend) || (st && st.backend) || 'vulkan').toLowerCase();
+  const nextBe = curBe === 'cuda' ? 'vulkan' : 'cuda';
+  await api('/api/backend', {backend: nextBe});
+};
 
 // --- tasks ---
 async function openTask(id) {
@@ -877,6 +925,7 @@ async function openTask(id) {
   $('title').textContent = t.title; $('folder').textContent = t.workspace.split(/[\\/]/).filter(Boolean).slice(-2).join(' / '); $('folder').title = 'Working folder: ' + t.workspace + (items.length ? '' : '\nClick to choose another');
   openDirs.clear();
   renderFeed(); renderSide(); renderBar(); renderChanged(); renderTree($('tree'), '');
+  refreshSimStatus(true);
   $('text').focus();
 }
 async function newTask(workspace) {
@@ -1010,6 +1059,69 @@ $('mode').onchange = e => api('/api/mode', {mode: e.target.value});
 $('undo').onclick = async () => { const r = await api('/api/undo', {task: cur}); if (r.error) alert(r.error); else { undoN = r.undo; renderBar(); renderTree($('tree'), ''); } };
 $('compact').onclick = () => api('/api/send', {task: cur, text: '/compact', route: 'local'});
 $('unload').onclick = async () => { $('unload').disabled = true; await api('/api/unload', {}); };
+
+// --- App Simulation tab & Split mode ---
+let simTab = localStorage.getItem('sicode-maintab') || 'chat';
+let simPoll = null;
+function resolveSimUrl(raw) {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s) || s.startsWith('/preview/')) return s;
+  return '/preview/' + ((st && st.preview_token) || '') + '/' + cur + '/' + s.replace(/^\/+/, '');
+}
+function loadSimFrame(url) {
+  const full = resolveSimUrl(url);
+  if (!full) return;
+  if ($('simurl').value !== url) $('simurl').value = url;
+  // a workspace page served by SiCode itself must not share this page's origin (it could read the access token);
+  // a dev server on its own port is a different origin already and may keep its storage
+  const own = new URL(full, location.href).origin === location.origin;
+  $('simframe').setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-pointer-lock' + (own ? '' : ' allow-same-origin'));
+  $('simframe').src = full;
+}
+function setMainTab(tab) {
+  simTab = tab;
+  localStorage.setItem('sicode-maintab', tab);
+  for (const b of $('maintabs').children) b.classList.toggle('on', b.dataset.tab === tab);
+  $('worksplit').className = tab === 'chat' ? '' : tab;
+  if (tab !== 'chat' && cur && (!$('simframe').getAttribute('src') || $('simframe').getAttribute('src') === 'about:blank')) {
+    refreshSimStatus(true);
+  }
+}
+$('maintabs').onclick = e => { const b = e.target.closest('button'); if (b) setMainTab(b.dataset.tab); };
+setMainTab(simTab);
+
+async function refreshSimStatus(loadIfIdle = false) {
+  if (!cur) return;
+  const r = await api('/api/sim-status?task=' + encodeURIComponent(cur));
+  if (r.error) return;
+  if (r.cmd) $('simcmd').value = r.cmd;
+  else if (!$('simcmd').value && r.suggested_cmd) $('simcmd').value = r.suggested_cmd;
+  $('simrun').textContent = r.running ? 'Stop' : 'Run';
+  $('simrun').className = r.running ? 'danger' : 'primary';
+  $('simlogs').textContent = r.logs || '';
+  if (r.running && r.url && ($('simurl').value !== r.url || !$('simframe').getAttribute('src'))) {
+    loadSimFrame(r.url);
+  } else if (loadIfIdle && !r.running && r.suggested_file && simTab !== 'chat') {
+    loadSimFrame(r.suggested_file);
+  }
+  if (r.running && !simPoll) simPoll = setInterval(() => refreshSimStatus(false), 1500);
+  if (!r.running && simPoll) { clearInterval(simPoll); simPoll = null; }
+}
+$('simrun').onclick = async () => {
+  if (!cur) return;
+  if ($('simrun').textContent === 'Stop') {
+    await api('/api/sim-stop', {task: cur});
+  } else {
+    $('simlogs').hidden = false;
+    await api('/api/sim-start', {task: cur, cmd: $('simcmd').value});
+  }
+  refreshSimStatus(false);
+};
+$('simgo').onclick = () => { loadSimFrame($('simurl').value); };
+$('simurl').onkeydown = e => { if (e.key === 'Enter') loadSimFrame($('simurl').value); };
+$('simlogbtn').onclick = () => { $('simlogs').hidden = !$('simlogs').hidden; };
+$('simpop').onclick = () => { const u = resolveSimUrl($('simurl').value); if (u) window.open(u, '_blank'); };
 $('fileview').onclick = e => { const b = e.target.closest('button'); if (b) showFile(b.dataset.v); };
 document.querySelectorAll('[data-close]').forEach(b => b.onclick = () => b.closest('dialog').close());
 function plannerNote() {
