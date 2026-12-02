@@ -271,3 +271,54 @@ generation from 11 to about 24 tok/s.
   Q2_0 80.6%.
 - Tried there and left off: extra slots refilled with predicted experts, overlapping the drafter with the
   verify pass (7% slower), batched DMA submission (no gain).
+
+## Strata NVFP4 pack against this engine (2026-12-01, RTX 5090 machine)
+
+- Strata installed at `G:\work\Strata` (engine 0.1.59, CUDA 13, started with its own `strata-nvfp4-nvfp4.json`:
+  the NVFP4-GPTQ pack, experts 63.3 GiB, cache 5,433 experts / 14.0 GiB) against our `3051da5` with UD-Q4_K_XL.
+  Same prompts, greedy, thinking off, cold cache, one run each; an idle second engine of ours was loaded and
+  Windows had moved its VRAM out (9.2 GB in use before each run).
+- Generation, 400 tokens, three prompts: Strata 113 / 97 / 120 tok/s, Vulkan 62 / 50 / 54, CUDA 56 / 43 / 49.
+  After a 5,679-token prompt: Strata 91, Vulkan 44, CUDA 40.
+- Reading the 5,679-token prompt: Strata 3,738 tok/s, Vulkan 927, CUDA 820 (streamed experts).
+- Expert lookups served from VRAM in generation: Strata 77-82% (plus 2-3% read by the GPU over PCIe), ours 65-66%.
+- The two packs are different weights (NVFP4 experts are 15% smaller), so this is not a same-file comparison.
+- Same file: a Strata pack made from our UD-Q4_K_XL GGUF (`tools/iq_pack.py --compat-bf16`, 1.4 GB, in
+  `G:\work\Strata-data\packs\ud-q4_k_xl`; the experts are read from the GGUF), options `--spec 4 --spec-min-p 0.5
+  --kv int8 --kv-resident 32768 --prefill auto`, 262,144 context, cache 5,262 experts / 15.35 GiB. Generation,
+  400 tokens, five prompts in one server session: Strata 122 / 125 / 135 / 131 / 149 tok/s; ours, a new process per
+  prompt, Vulkan 80 / 69 / 71 / 65 / 75 and CUDA 64 / 53 / 55 / 53 / 61. After the 5,679-token prompt: Strata 100,
+  Vulkan 55, CUDA 47. Reading that prompt: Strata 3,873 tok/s, Vulkan 1,054, CUDA 836.
+- Our runs had the larger cache (the card was at 0.9 GB before them, 9.2 GB before Strata started): 75-76% of
+  generation lookups from VRAM against Strata's 82-87% plus 4-6% read by the GPU over PCIe.
+- Strata accepts fewer drafts per token offered (235-272 of 343-367) but offers more per pass (`--spec 4`).
+
+## Missed experts copied inside the layer (2026-12-01, RTX 5090 machine, Vulkan and CUDA)
+
+- The expert arena (every expert once more in host memory in slot layout: a host-visible Vulkan buffer, pinned
+  memory in CUDA) is now built by default when the free RAM is at least twice the experts' size plus 8 GB.
+  `QW_ARENA=0` turns it off, `QW_ARENA=1` skips the RAM check. It costs 5 s at start on Vulkan and 10.5 s on CUDA
+  here, and 74.6 GB of RAM. What an earlier note says about `QW_ARENA` being off by default is out of date.
+- In generation, after a layer's routing is known, the hottest of its missed experts are copied from the arena
+  as part of the layer's own GPU submission and run there with the cached ones, while the CPU computes the
+  rest. An expert that is hotter than the coldest cached one (same margin as before) is copied straight into
+  that slot, the others into a 16-slot scratch region. This replaces the fills between passes (no repack, no
+  staging) while the arena is present; the old path remains without it and after a streamed prompt.
+- How many: a share of the layer's misses that follows the balance. After the CPU has finished its experts the
+  backend asks whether the GPU part has finished too and moves the share up by 0.02 or down by 0.01. It settles
+  near 30%. `QW_DIRECT_FRAC` fixes the share, `QW_DIRECT` caps the count per layer (0 = off).
+- The usage statistics already order the preload (`expert_usage.bin` in the model folder); the benchmarks ran
+  with `--no-stats`, which hides it. With them a 400-token run is about 28% faster than cold (68 -> 88 tok/s).
+- Measured, 400 tokens, usage statistics from earlier sessions, one run each, card nearly free (20 GB cache):
+  Vulkan 87 -> 103-108, 83 -> 98-102 and 70 -> 79-87 tok/s on three prompts; CUDA 69 -> 80 and 66 -> 78. Cold
+  (`--no-stats`): Vulkan 75 -> 98 and 71 -> 91 with four copies per layer.
+- The 5,679-token prompt: reading Vulkan 1,121 -> 1,476 tok/s, CUDA 890 -> 1,376 (the stream is a plain copy);
+  generation after it Vulkan 57 -> 65, CUDA 49 -> 55.
+- Where a Vulkan run of 3.3 s goes now: 1.6 s GPU wait, 1.8 s CPU experts (about 9% of the lookups; 83 us per
+  expert, the RAM-bound figure). The GPU wait is execution: 0.35 ms per layer against 0.33 ms of shader time,
+  so a single submission per pass with no host wait per layer would gain about 0.02 ms per layer on Vulkan.
+  Not built for that reason. On CUDA `QW_GRAPH=1` measured 80 -> 82 and 77 -> 81 tok/s (single runs) and stays
+  off.
+- Not done: the CPU kernels still read the mapped GGUF, so the experts are in RAM twice. Reading the arena
+  instead needs a planar Q8_0 kernel.
+- Tests: the real model passes on cpu, vulkan and cuda with the new path; the tiny model as before.

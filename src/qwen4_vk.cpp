@@ -237,6 +237,10 @@ public:
         if (stream_thread_.joinable()) { stream_synced(INT_MAX); stream_thread_.join(); }
         std::fprintf(stderr, "[vulkan] expert lookups: %llu on the GPU (cached), %llu on the CPU; %llu cache fills\n",
                      (unsigned long long)hits_, (unsigned long long)misses_, (unsigned long long)fills_);
+        if (xcopied_)
+            std::fprintf(stderr, "[vulkan] %llu more lookups on the GPU from experts copied for one layer; %llu experts copied inside a layer "
+                                 "(%.0f%% of a layer's missed experts on average)\n",
+                         (unsigned long long)direct_, (unsigned long long)xcopied_, xfrac_n_ ? 100.0 * xfrac_sum_ / xfrac_n_ : 0.0);
         if (streamed_)
             std::fprintf(stderr, "[vulkan] prompt reading: %llu lookups on experts streamed to the GPU (%.1f GB sent); "
                                  "%.2fs waiting for them, %.2fs giving the VRAM back to the cache\n",
@@ -504,6 +508,24 @@ private:
     double t_emb_ = 0,t_qwait_ = 0, t_qsel_ = 0, t_qupd_ = 0;  // embeddings; sparse attention: GPU wait, selection, key update  // parts of the CPU time, and the rest of a pass
     double t_gpu_ = 0, t_cpu_ = 0, t_fill_ = 0;  // seconds per stage of the MoE sync (QW_PROFILE)
     uint64_t tick_ = 0, hits_ = 0, misses_ = 0, fills_ = 0;
+    // With the arena, a layer's missed experts can be copied from host memory inside the layer's own submission
+    // and run on the GPU at once (xdirect_max_ per layer): into a cache slot when the expert earns one, else
+    // into a scratch region.
+    int xdirect_max_ = 16;
+    // Share of a layer's missed experts that is copied. It follows the balance: after the CPU has finished its
+    // experts, the GPU part of the layer should just have finished too (QW_DIRECT_FRAC fixes it).
+    float xdirect_frac_ = 0.4f;
+    bool xdirect_tune_ = true;
+    double xfrac_sum_ = 0;
+    uint64_t xfrac_n_ = 0;
+    Buf* xscratch_ = nullptr;
+    std::vector<std::vector<int>> victims_;   // per class: the coldest slots at the start of the pass, coldest first
+    std::vector<size_t> vnext_;
+    std::vector<uint64_t> xbase_;             // per expert of the layer: address in the scratch region, or 0
+    std::vector<int> xmiss_;
+    struct XCopy { Buf* dst; VkDeviceSize doff; int e; };
+    std::vector<XCopy> xcopies_;
+    uint64_t direct_ = 0, xcopied_ = 0;       // lookups served from the scratch region; experts copied in a layer
 
     // ---- setup ----------------------------------------------------------------------------
     // Q8_0 goes up planar; anything else is dequantized to f32 (only small / float tensors in practice).
@@ -783,17 +805,28 @@ private:
         return true;
     }
 
-    // QW_ARENA=1: every expert once more in host memory the card can read, in the layout of a cache slot.
-    // The stream then is a plain copy at the speed of the link (24-25 GB/s) instead of a repack into a staging
-    // buffer first (11.5 GB/s on all threads). Off by default: it costs the experts' size in RAM a second time and
-    // 27 s at start, generation measured slower with it (27 against 35 tok/s), and from about 2,000 tokens the
-    // GPU is the limit either way (474 against 472 tok/s at 2,425 tokens, 627 against 619 at 8,050).
+    // The expert arena: every expert once more in host memory the card can read, in the layout of a cache slot.
+    // In generation the hottest of a layer's missed experts are copied from it inside the layer's submission
+    // (moe), and a long prompt's stream is a plain copy at the speed of the link (24-25 GB/s) instead of a
+    // repack into a staging buffer first (11.5 GB/s on all threads). It costs the experts' size in RAM a second
+    // time and 5 s at start (27 s on the RTX 4090 machine), so it is built only when that much RAM is free
+    // beside the mapped file. QW_ARENA=0 turns it off, QW_ARENA=1 skips the RAM check.
     void build_arena() {
         const char* ev = std::getenv("QW_ARENA");
-        if (stream_min_ <= 0 || !ev || std::atoi(ev) == 0) return;
+        if (ev && std::atoi(ev) == 0) return;
         auto t0 = std::chrono::steady_clock::now();
         const int E = c_.n_experts;
         VkDeviceSize total = 0;
+        for (const GLayer& g : L_) total += g.slot_size * E;
+        if (!ev) {
+            const uint64_t avail = qw_available_ram();
+            if (avail < 2 * total + (8ull << 30)) {
+                std::fprintf(stderr, "[vulkan] no expert arena: it needs %.0f GB of free RAM beside the model file, %.0f GB are free\n",
+                             total / 1073741824.0, avail / 1073741824.0);
+                return;
+            }
+        }
+        total = 0;
         for (int l = 0; l < (int)L_.size(); l++) {
             Buf* b = nullptr;
             try {
@@ -814,6 +847,16 @@ private:
         }
         std::fprintf(stderr, "[vulkan] expert arena: %.1f GB in host memory the card reads directly, filled in %.1fs\n",
                      total / 1073741824.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        if (const char* dv = std::getenv("QW_DIRECT")) xdirect_max_ = std::max(0, std::min(64, std::atoi(dv)));
+        if (const char* dv = std::getenv("QW_DIRECT_FRAC")) {
+            xdirect_frac_ = (float)std::atof(dv);
+            xdirect_tune_ = false;
+        }
+        if (xdirect_max_ > 0) {
+            VkDeviceSize ss = 0;
+            for (const GLayer& g : L_) ss = std::max(ss, g.slot_size);
+            xscratch_ = gpu_.create(ss * xdirect_max_, Mem::Device, true);
+        }
     }
     // Copies from a layer's arena buffer into slots or a stream region, neighbours merged.
     static void add_copy(std::vector<VkBufferCopy>& v, VkDeviceSize src, VkDeviceSize dst, VkDeviceSize size) {
@@ -1537,6 +1580,9 @@ private:
         uint32_t* comb = (uint32_t*)(htab_->map + htab_comb_);
         uint32_t ne = 0, row = 0;
         cpu_experts_.clear();
+        const bool direct = xscratch_ && !st && !victims_.empty();
+        xcopies_.clear();
+        xmiss_.clear();
         for (int e = 0; e < E; e++) {
             if (per_[e].empty()) continue;
             const int key = l * E + e;
@@ -1544,9 +1590,56 @@ private:
             recent_[key] += (uint32_t)per_[e].size();
             if (ema_ > 0) heat_[key] += (float)per_[e].size();
             if (use_pred_) pass_used_.push_back({key, (uint32_t)per_[e].size()});
+            if (!direct) continue;
+            if (where_[key].first < 0) xmiss_.push_back(e);
+            else slots_[where_[key].first][where_[key].second].tick = tick_;
+        }
+        const bool xd = direct && !xmiss_.empty();
+        if (xd) {
+            // The hottest missed experts of the layer go to the card now: the copy and their kernels are part of
+            // the submission below, so the GPU has them while the CPU computes the others.
+            xbase_.assign(E, 0);
+            const size_t nd = std::min<size_t>((size_t)xdirect_max_, (size_t)(xdirect_frac_ * xmiss_.size() + 0.5f));
+            std::partial_sort(xmiss_.begin(), xmiss_.begin() + nd, xmiss_.end(), [&](int a, int b) {
+                const float ha = heat(l * E + a), hb = heat(l * E + b);
+                return ha != hb ? ha > hb : a < b;
+            });
+            const int k = g.cls;
+            auto& sl = slots_[k];
+            uint32_t nscratch = 0;
+            for (size_t i = 0; i < nd; i++) {
+                const int e = xmiss_[i], key = l * E + e;
+                int v = -1;
+                while (vnext_[k] < victims_[k].size()) {  // the coldest slot not used in this pass
+                    const int c = victims_[k][vnext_[k]];
+                    if (sl[c].tick != tick_) { v = c; break; }
+                    vnext_[k]++;
+                }
+                if (v >= 0 && (sl[v].key < 0 || heat(key) >= heat(sl[v].key) + fill_margin())) {
+                    if (sl[v].key >= 0) where_[sl[v].key] = {-1, -1};
+                    sl[v].key = key;
+                    sl[v].tick = tick_;
+                    where_[key] = {k, v};
+                    vnext_[k]++;
+                    fills_++;
+                    xcopies_.push_back({sl[v].buf, sl[v].off, e});
+                } else {
+                    xbase_[e] = xscratch_->addr + (uint64_t)nscratch * g.slot_size;
+                    xcopies_.push_back({xscratch_, (VkDeviceSize)nscratch * g.slot_size, e});
+                    nscratch++;
+                }
+            }
+            xcopied_ += xcopies_.size();
+        }
+        for (int e = 0; e < E; e++) {
+            if (per_[e].empty()) continue;
+            const int key = l * E + e;
             uint64_t base;
-            if (where_[key].first < 0) {
-                pending_.push_back(key);
+            if (xd && where_[key].first < 0 && xbase_[e]) {
+                direct_ += per_[e].size();
+                base = xbase_[e];
+            } else if (where_[key].first < 0) {
+                if (!direct) pending_.push_back(key);
                 if (!st) {
                     misses_ += per_[e].size();
                     cpu_experts_.push_back(e);
@@ -1582,6 +1675,10 @@ private:
         // GPU: shared expert + cached routed experts, submitted right away via submit_chain() so they run
         // in parallel while the CPU computes the uncached experts
         gpu_.begin();
+        if (!xcopies_.empty()) {
+            for (const XCopy& c : xcopies_) gpu_.copy(xarena_[l], (VkDeviceSize)c.e * g.slot_size, c.dst, c.doff, g.slot_size);
+            gpu_.barrier();
+        }
         mat(g.sgate, xn_.addr(), sgate_.addr(), n, H, 0, 0, "shared_gate");
         mat_swiglu(g.sh_gate, g.sh_up, xn_.addr(), sact_.addr(), n);
         if (ne) {
@@ -1652,6 +1749,12 @@ private:
         }
         t_gpu_ += std::chrono::duration<double>(tp1 - tp0).count();
         t_cpu_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp1).count();
+        if (direct && !xmiss_.empty()) {
+            if (xdirect_tune_)
+                xdirect_frac_ = std::max(0.05f, std::min(0.95f, xdirect_frac_ + (gpu_.chain_done() ? 0.02f : -0.01f)));
+            xfrac_sum_ += xdirect_frac_;
+            xfrac_n_++;
+        }
 
         // GPU: upload fp16 CPU rows + row_ids, then run fused combine + hyper-connection injection
         if (rows_cpu) gpu_.copy(hcy_, 0, cy16_.b, cy16_.off, (VkDeviceSize)rows_cpu * H * 2);
@@ -1751,6 +1854,22 @@ private:
         }
         tick_++;
         if (ema_ > 0) { const float k = 1.f - 1.f / ema_; for (float& h : heat_) h *= k; }
+        if (xscratch_ && !stream) {  // the slots this pass may refill: the coldest of each class
+            victims_.resize(slots_.size());
+            vnext_.assign(slots_.size(), 0);
+            const size_t want = (size_t)xdirect_max_ * (L_.size() + 1);
+            for (size_t k = 0; k < slots_.size(); k++) {
+                std::vector<int>& v = victims_[k];
+                v.resize(slots_[k].size());
+                std::iota(v.begin(), v.end(), 0);
+                const size_t nv = std::min(want, v.size());
+                auto cold = [&](int i) { return slots_[k][i].key < 0 ? -1.f : heat(slots_[k][i].key); };
+                std::partial_sort(v.begin(), v.begin() + nv, v.end(), [&](int a, int b) { return cold(a) < cold(b); });
+                v.resize(nv);
+            }
+        } else {
+            victims_.clear();
+        }
         gpu_.begin();
         gpu_.copy(hx_, 0, x_.b, x_.off, (VkDeviceSize)n * HC * 4);
         if (ple_hist_) gpu_.copy(hemb_, 0, emb_.b, emb_.off, (VkDeviceSize)n * H * 4);

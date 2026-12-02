@@ -15,6 +15,7 @@
 #include "shaders_spv.h"
 
 uint64_t qw_system_free_vram(const char* device_name);  // vram_query.cpp: over all processes, 0 = unknown
+uint64_t qw_available_ram();                            // vram_query.cpp: physical RAM free or in the file cache, 0 = unknown
 
 #define VK_CHECK(x)                                                                                     \
     do {                                                                                                \
@@ -179,6 +180,7 @@ public:
         VK_CHECK(vkAllocateCommandBuffers(dev_, &cai, &cmd2_));
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VK_CHECK(vkCreateFence(dev_, &fci, nullptr, &fence_));
+        VK_CHECK(vkCreateFence(dev_, &fci, nullptr, &cfence_));
         if (tqueue_ != VK_NULL_HANDLE) {
             pci.queueFamilyIndex = tfam_;
             VK_CHECK(vkCreateCommandPool(dev_, &pci, nullptr, &tpool_));
@@ -235,6 +237,7 @@ public:
         }
         vkDestroyPipelineLayout(dev_, layout_, nullptr);
         vkDestroyFence(dev_, fence_, nullptr);
+        vkDestroyFence(dev_, cfence_, nullptr);
         vkDestroyCommandPool(dev_, pool_, nullptr);
         if (tfence_) vkDestroyFence(dev_, tfence_, nullptr);
         if (tpool_) vkDestroyCommandPool(dev_, tpool_, nullptr);
@@ -352,10 +355,17 @@ public:
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd_;
-        VK_CHECK(vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE));
+        if (chain_pending_) {  // the submit_wait() since then has covered it
+            VK_CHECK(vkWaitForFences(dev_, 1, &cfence_, VK_TRUE, UINT64_MAX));
+            VK_CHECK(vkResetFences(dev_, 1, &cfence_));
+        }
+        VK_CHECK(vkQueueSubmit(queue_, 1, &si, cfence_));
+        chain_pending_ = true;
         std::swap(cmd_, cmd2_);
         begin();
     }
+    // Whether the part submitted by the last submit_chain() has finished (true when there was none).
+    bool chain_done() const { return !chain_pending_ || vkGetFenceStatus(dev_, cfence_) == VK_SUCCESS; }
     void wait() {
         // Short submissions (one per layer in the hybrid MoE path) finish in well under a millisecond: poll
         // before falling back to a blocking wait, whose wake-up alone can cost that much.
@@ -529,6 +539,8 @@ private:
     std::vector<const char*> labels_;
     std::unordered_map<std::string, std::pair<double, uint64_t>> prof_;  // label -> (ms, calls)
     VkFence fence_ = VK_NULL_HANDLE;
+    VkFence cfence_ = VK_NULL_HANDLE;  // submit_chain()'s first part
+    bool chain_pending_ = false;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     std::unordered_map<std::string, VkPipeline> pipelines_;
     std::vector<Buf*> bufs_;

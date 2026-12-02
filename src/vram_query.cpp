@@ -46,6 +46,18 @@ uint64_t qw_system_free_vram(const char* device_name) {
     FreeLibrary(h);
     return free;
 }
+
+// Physical RAM that can be taken without paging (free pages and the file cache), 0 = unknown.
+uint64_t qw_available_ram() {
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? ms.ullAvailPhys : 0;
+}
 #else
+#include <unistd.h>
 uint64_t qw_system_free_vram(const char*) { return 0; }
+uint64_t qw_available_ram() {
+    const long pages = sysconf(_SC_AVPHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+    return pages > 0 && size > 0 ? (uint64_t)pages * (uint64_t)size : 0;
+}
 #endif

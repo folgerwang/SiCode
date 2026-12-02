@@ -31,6 +31,7 @@
 #include "qwen4_qsa.h"
 
 uint64_t qw_system_free_vram(const char* device_name);  // vram_query.cpp: over all processes, 0 = unknown
+uint64_t qw_available_ram();                            // vram_query.cpp: physical RAM free or in the file cache, 0 = unknown
 
 #define CUDA_CHECK(x)                                                                                               \
     do {                                                                                                            \
@@ -1341,6 +1342,7 @@ public:
         CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
         CUDA_CHECK(cudaEventCreateWithFlags(&route_done_, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&fill_done_, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&chain_done_, cudaEventDisableTiming));
 
         use_dp4a_ = std::getenv("QW_DP4A") != nullptr;
         use_graph_ = std::getenv("QW_GRAPH") != nullptr;
@@ -1363,6 +1365,7 @@ public:
         if (const char* ev = std::getenv("QW_STREAM_MIN")) stream_min_ = std::max(0, std::atoi(ev));  // 0 = off
         if (const char* ev = std::getenv("QW_STREAM_CHUNK")) stream_chunk_ = std::max(1, std::min(NMAX, std::atoi(ev)));
         if (const char* ev = std::getenv("QW_STREAM_THREADS")) stream_threads_ = std::max(1, std::atoi(ev));
+        build_arena();
         reset();
         warm_experts();
     }
@@ -1373,6 +1376,10 @@ public:
         cudaDeviceSynchronize();
         std::fprintf(stderr, "[cuda] expert lookups: %llu on the GPU (cached), %llu on the CPU; %llu cache fills\n",
                      (unsigned long long)hits_, (unsigned long long)misses_, (unsigned long long)fills_);
+        if (xcopied_)
+            std::fprintf(stderr, "[cuda] %llu more lookups on the GPU from experts copied for one layer; %llu experts copied inside a layer "
+                                 "(%.0f%% of a layer's missed experts on average)\n",
+                         (unsigned long long)direct_, (unsigned long long)xcopied_, xfrac_n_ ? 100.0 * xfrac_sum_ / xfrac_n_ : 0.0);
         if (streamed_)
             std::fprintf(stderr, "[cuda] prompt reading: %llu lookups on experts streamed to the GPU (%.1f GB sent); "
                                  "%.2fs waiting for them, %.2fs giving the VRAM back to the cache\n",
@@ -1395,6 +1402,7 @@ public:
         for (void* p : host_bufs_) cudaFreeHost(p);
         if (route_done_) cudaEventDestroy(route_done_);
         if (fill_done_) cudaEventDestroy(fill_done_);
+        if (chain_done_) cudaEventDestroy(chain_done_);
         if (stream_) cudaStreamDestroy(stream_);
         if (copy_stream_) cudaStreamDestroy(copy_stream_);
     }
@@ -1849,6 +1857,56 @@ private:
         }
     }
 
+    // The expert arena (see qwen4_vk.cpp): every expert once more in pinned host memory, in slot layout.
+    // QW_ARENA=0 turns it off, QW_ARENA=1 skips the RAM check.
+    void build_arena() {
+        const char* ev = std::getenv("QW_ARENA");
+        if (ev && std::atoi(ev) == 0) return;
+        auto t0 = std::chrono::steady_clock::now();
+        const int E = c_.n_experts;
+        size_t total = 0;
+        for (const CLayer& g : L_) total += g.slot_size * E;
+        if (!ev) {
+            const uint64_t avail = qw_available_ram();
+            if (avail < 2 * (uint64_t)total + (8ull << 30)) {
+                std::fprintf(stderr, "[cuda] no expert arena: it needs %.0f GB of free RAM beside the model file, %.0f GB are free\n",
+                             total / 1073741824.0, avail / 1073741824.0);
+                return;
+            }
+        }
+        for (int l = 0; l < (int)L_.size(); l++) {
+            void* p = nullptr;
+            if (cudaMallocHost(&p, L_[l].slot_size * E) != cudaSuccess) {
+                cudaGetLastError();
+                for (uint8_t* a : xarena_) {
+                    host_bufs_.erase(std::find(host_bufs_.begin(), host_bufs_.end(), (void*)a));
+                    cudaFreeHost(a);
+                }
+                xarena_.clear();
+                std::fprintf(stderr, "[cuda] no pinned memory for the expert arena (layer %d)\n", l);
+                return;
+            }
+            host_bufs_.push_back(p);
+            uint8_t* b = reinterpret_cast<uint8_t*>(p);
+            xarena_.push_back(b);
+            cpu_.parallel_for(E, [&](int64_t i0, int64_t i1) {
+                for (int64_t e = i0; e < i1; e++) write_expert(l * E + (int)e, b + (size_t)e * L_[l].slot_size);
+            }, 1);
+        }
+        std::fprintf(stderr, "[cuda] expert arena: %.1f GB in pinned host memory, filled in %.1fs\n", total / 1073741824.0,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        if (const char* dv = std::getenv("QW_DIRECT")) xdirect_max_ = std::max(0, std::min(64, std::atoi(dv)));
+        if (const char* dv = std::getenv("QW_DIRECT_FRAC")) {
+            xdirect_frac_ = (float)std::atof(dv);
+            xdirect_tune_ = false;
+        }
+        if (xdirect_max_ > 0) {
+            size_t ss = 0;
+            for (const CLayer& g : L_) ss = std::max(ss, g.slot_size);
+            xscratch_ = dev_alloc(ss * xdirect_max_, true);
+        }
+    }
+
     // ---- long prompts: experts streamed to the card (see qwen4_vk.cpp for the reasoning) -----------
     bool stream_prepare(int cap) {
         if (sreg_[0] && sreg_[1] && acts_cap_ >= cap) return true;
@@ -1871,8 +1929,9 @@ private:
                 if (!release_expert_chunk()) throw std::runtime_error("out of VRAM for the expert stream");
         }
         borrowing_ = false;
-        for (uint8_t*& b : sstage_)
-            if (!b) b = host_alloc(region);
+        if (xarena_.empty())
+            for (uint8_t*& b : sstage_)
+                if (!b) b = host_alloc(region);
         return true;
     }
     void stream_begin() {
@@ -1893,6 +1952,31 @@ private:
     // trunk has finished layer l - 2 (which used the same region), and layer l + 1 is repacked meanwhile.
     void stream_run() {
         const int NL = c_.n_layers, E = c_.n_experts;
+        if (!xarena_.empty()) {  // straight from the arena: one copy per run of neighbouring experts
+            for (int l = 0; l < NL; l++) {
+                {
+                    std::unique_lock<std::mutex> lk(stream_mu_);
+                    stream_cv_.wait(lk, [&] { return stream_synced_ >= l - 1; });
+                }
+                const size_t ss = L_[l].slot_size;
+                const std::vector<int>& list = stream_list_[l];
+                for (size_t i = 0; i < list.size();) {
+                    size_t j = i + 1;
+                    while (j < list.size() && list[j] == list[j - 1] + 1) j++;
+                    cudaMemcpyAsync(sreg_[l & 1] + i * ss, xarena_[l] + (size_t)list[i] * ss, (j - i) * ss,
+                                    cudaMemcpyHostToDevice, copy_stream_);
+                    i = j;
+                }
+                stream_bytes_ += list.size() * ss;
+                cudaStreamSynchronize(copy_stream_);
+                {
+                    std::lock_guard<std::mutex> lk(stream_mu_);
+                    stream_landed_ = l;
+                }
+                stream_cv_.notify_all();
+            }
+            return;
+        }
         std::vector<std::thread> workers;
         auto repack = [&](int l) {
             const std::vector<int>& list = stream_list_[l];
@@ -2604,6 +2688,9 @@ private:
         uint32_t* comb = reinterpret_cast<uint32_t*>(htab_ + htab_comb_);
         uint32_t ne = 0, row = 0;
         cpu_experts_.clear();
+        const bool direct = xscratch_ && !st && !victims_.empty();
+        xcopies_.clear();
+        xmiss_.clear();
         for (int e = 0; e < E; e++) {
             if (per_[e].empty()) continue;
             const int key = l * E + e;
@@ -2611,9 +2698,54 @@ private:
             recent_[key] += (uint32_t)per_[e].size();
             if (ema_ > 0) heat_[key] += (float)per_[e].size();
             if (use_pred_) pass_used_.push_back({key, (uint32_t)per_[e].size()});
+            if (!direct) continue;
+            if (where_[key].first < 0) xmiss_.push_back(e);
+            else slots_[where_[key].first][where_[key].second].tick = tick_;
+        }
+        const bool xd = direct && !xmiss_.empty();
+        if (xd) {  // the hottest missed experts of the layer go to the card now (see qwen4_vk.cpp)
+            xbase_.assign(E, 0);
+            const size_t nd = std::min<size_t>((size_t)xdirect_max_, (size_t)(xdirect_frac_ * xmiss_.size() + 0.5f));
+            std::partial_sort(xmiss_.begin(), xmiss_.begin() + nd, xmiss_.end(), [&](int a, int b) {
+                const float ha = heat(l * E + a), hb = heat(l * E + b);
+                return ha != hb ? ha > hb : a < b;
+            });
+            const int k = g.cls;
+            auto& sl = slots_[k];
+            uint32_t nscratch = 0;
+            for (size_t i = 0; i < nd; i++) {
+                const int e = xmiss_[i], key = l * E + e;
+                int v = -1;
+                while (vnext_[k] < victims_[k].size()) {  // the coldest slot not used in this pass
+                    const int c = victims_[k][vnext_[k]];
+                    if (sl[c].tick != tick_) { v = c; break; }
+                    vnext_[k]++;
+                }
+                if (v >= 0 && (sl[v].key < 0 || heat(key) >= heat(sl[v].key) + fill_margin())) {
+                    if (sl[v].key >= 0) where_[sl[v].key] = {-1, -1};
+                    sl[v].key = key;
+                    sl[v].tick = tick_;
+                    where_[key] = {k, v};
+                    vnext_[k]++;
+                    fills_++;
+                    xcopies_.push_back({sl[v].buf + sl[v].off, e});
+                } else {
+                    xbase_[e] = reinterpret_cast<uint64_t>(xscratch_) + (uint64_t)nscratch * g.slot_size;
+                    xcopies_.push_back({xscratch_ + (size_t)nscratch * g.slot_size, e});
+                    nscratch++;
+                }
+            }
+            xcopied_ += xcopies_.size();
+        }
+        for (int e = 0; e < E; e++) {
+            if (per_[e].empty()) continue;
+            const int key = l * E + e;
             uint64_t base;
-            if (where_[key].first < 0) {
-                pending_.push_back(key);
+            if (xd && where_[key].first < 0 && xbase_[e]) {
+                direct_ += per_[e].size();
+                base = xbase_[e];
+            } else if (where_[key].first < 0) {
+                if (!direct) pending_.push_back(key);
                 if (!st) {
                     misses_ += per_[e].size();
                     cpu_experts_.push_back(e);
@@ -2646,6 +2778,8 @@ private:
         if (st) stream_wait(l);
 
         // GPU: upload entries + toks and launch cached experts right away so they overlap with CPU experts
+        for (const XCopy& c : xcopies_)
+            CUDA_CHECK(cudaMemcpyAsync(c.dst, xarena_[l] + (size_t)c.e * g.slot_size, g.slot_size, cudaMemcpyHostToDevice, stream_));
         if (ne) {
             CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(dtab_), htab_, ne * sizeof(ExpertEntry),
                                        cudaMemcpyHostToDevice, stream_));
@@ -2656,6 +2790,8 @@ private:
             dispatch_expert<false>(g.cd, gemm, dtab_, dtab_ + htab_toks_, act_, ey_, g.off_down, g.s_down, 0, 0,
                                    H, I, I, H, 1, ne);
         }
+
+        if (xd) CUDA_CHECK(cudaEventRecord(chain_done_, stream_));
 
         // CPU: compute uncached experts directly from mmapped GGUF; pack output to fp16 for 2x less PCIe traffic
         size_t rows_cpu = 0;
@@ -2704,6 +2840,14 @@ private:
         }
         t_gpu_ += std::chrono::duration<double>(tp1 - tp0).count();
         t_cpu_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp1).count();
+        if (xd) {
+            if (xdirect_tune_) {
+                const bool done = cudaEventQuery(chain_done_) == cudaSuccess;
+                xdirect_frac_ = std::max(0.05f, std::min(0.95f, xdirect_frac_ + (done ? 0.02f : -0.01f)));
+            }
+            xfrac_sum_ += xdirect_frac_;
+            xfrac_n_++;
+        }
 
         if (rows_cpu)
             CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(cy16_), hcy_, (size_t)rows_cpu * H * 2,
@@ -2791,6 +2935,22 @@ private:
         if (ema_ > 0) {
             const float k = 1.f - 1.f / ema_;
             for (float& h : heat_) h *= k;
+        }
+        if (xscratch_ && !stream) {  // the slots this pass may refill: the coldest of each class
+            victims_.resize(slots_.size());
+            vnext_.assign(slots_.size(), 0);
+            const size_t want = (size_t)xdirect_max_ * (L_.size() + 1);
+            for (size_t k = 0; k < slots_.size(); k++) {
+                std::vector<int>& v = victims_[k];
+                v.resize(slots_[k].size());
+                std::iota(v.begin(), v.end(), 0);
+                const size_t nv = std::min(want, v.size());
+                auto cold = [&](int i) { return slots_[k][i].key < 0 ? -1.f : heat(slots_[k][i].key); };
+                std::partial_sort(v.begin(), v.begin() + nv, v.end(), [&](int a, int b) { return cold(a) < cold(b); });
+                v.resize(nv);
+            }
+        } else {
+            victims_.clear();
         }
 
         CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(x_), hx_, (size_t)n * HC * 4, cudaMemcpyHostToDevice, stream_));
@@ -3064,6 +3224,22 @@ private:
     double t_swait_ = 0, t_sback_ = 0;
     bool sync_head_ = false;           // QW_PROFILE=2: wait before the output head, so the tails time only it
     uint64_t tick_ = 0, hits_ = 0, misses_ = 0, fills_ = 0;
+    // The expert arena and the copies of missed experts inside a layer: see qwen4_vk.cpp (build_arena, moe).
+    std::vector<uint8_t*> xarena_;            // per layer: all its experts in slot layout, pinned host memory
+    uint8_t* xscratch_ = nullptr;
+    int xdirect_max_ = 16;
+    float xdirect_frac_ = 0.4f;
+    bool xdirect_tune_ = true;
+    double xfrac_sum_ = 0;
+    uint64_t xfrac_n_ = 0;
+    cudaEvent_t chain_done_ = nullptr;        // after the layer's expert kernels
+    std::vector<std::vector<int>> victims_;   // per class: the coldest slots at the start of the pass, coldest first
+    std::vector<size_t> vnext_;
+    std::vector<uint64_t> xbase_;             // per expert of the layer: address in the scratch region, or 0
+    std::vector<int> xmiss_;
+    struct XCopy { uint8_t* dst; int e; };
+    std::vector<XCopy> xcopies_;
+    uint64_t direct_ = 0, xcopied_ = 0;
 };
 
 }  // namespace
