@@ -322,3 +322,39 @@ generation from 11 to about 24 tok/s.
 - Not done: the CPU kernels still read the mapped GGUF, so the experts are in RAM twice. Reading the arena
   instead needs a planar Q8_0 kernel.
 - Tests: the real model passes on cpu, vulkan and cuda with the new path; the tiny model as before.
+
+## GPU-bound decode, tail skip, fused hyper-connection step (2026-12-02, RTX 5090 machine)
+
+- Strata's log shows what the comparison had missed: its "route tail skip" is on by default
+  (`STRATA_ROUTE_TAIL_SKIP=7`) and left out about 25,000 missed experts per 400-token answer, about 40% of its
+  misses. Its passes take 21-24 ms all in (400 tokens in 128-136 passes), CPU pool 70-75 us per missed expert.
+- `QW_TAIL_SKIP=N` (both GPU backends, off by default): a missed expert that every token of the pass routes at
+  rank N or lower is left out (its lookups read a row of zeros, the weights are not renormalized). At 7, Vulkan,
+  400 tokens, usage statistics, five prompts, one run each: 99 / 89 / 84 / 83 / 98 -> 128 / 113 / 100 / 99 / 124
+  tok/s. Strata on the same file the day before: 122 / 125 / 135 / 131 / 149 (one warm server session).
+- What it costs: next-token logits with and without it at 25 prefixes of `tests/eval_long_ids.txt` (cache
+  preloaded from usage statistics, last 8 tokens fed one at a time, Vulkan): the top token changed in 4 of 25
+  (margins 0.3, 1.2, 2.0, 4.0) and the top-5 logits moved by 1.1-9.4. With a cold cache 2 of 13 changed, one at a
+  margin of 7. That is why it is off by default. `tests/check_gguf.py` sets `QW_TAIL_SKIP=0`.
+- Decode is GPU-bound now. With every missed expert left out (`QW_TAIL_SKIP=1 QW_DIRECT=0`) a pass still takes
+  20-21 ms against 23 ms with tail skip 7 and about 30 ms without: the CPU experts mostly hide behind the GPU's
+  cached experts. Any share of the misses from 30% to 70% on the GPU gives the same pass time.
+- `QW_GPU_PROFILE` overstates small dispatches: it waits at every submission and its per-dispatch sums do not add
+  up to the wall time. A change that removed 23 us per layer by its figures showed nothing in normal runs and 6%
+  in the GPU-bound test.
+- A thread of a thin shader stalls on every read whose value the next instruction needs. Reading all elements
+  first and using them afterwards took `q4_hc_norm` from 8.3 to 5.0 us. The same in the main matmul
+  (`q4_matmul.comp`, four chunks read ahead) made it slower (`dn_qkv` 36 -> 51 us, `hc_up` 9.7 -> 19.8): those are
+  throughput-bound and the extra registers cost more. In `q4_moe_combine_hc` it changed nothing.
+- A workgroup runs on one of the card's 170 processor blocks. A fused shader with one 1,024-thread workgroup per
+  token took 21 us; the same work as one 256-thread workgroup per (token, stream) takes 6.3 us.
+- `q4_hc_step` (Vulkan) / `q4_hc_step_kernel` (CUDA), decode only: the combine of the block before, the norm and
+  the injection logits in one dispatch (6.3 us against 8.3 + 7.6 + 4.1). The logits are written as per-stream
+  parts into `inj_` / `inj2_` in turn and summed by the readers. `QW_HC_FUSE=0` keeps the separate steps. Not
+  used with a Q8_0 injection matrix (the draft block), with `QW_GRAPH=1`, or from 9 tokens.
+- Tried and dropped: up projection and mix in one shader (23 us against 13.8), threads pinned one per physical
+  core (no difference), draft length 5 (about 3% better per token, within noise; 4 and 6 not better).
+- Host overhead per layer is small: about 13 us recording, 13-20 us per submit, 4 us tables.
+- CUDA, same prompts, before another program took the GPU: 81 / 72 / 68 / 64 / 78 tok/s without tail skip and
+  87 / 74 with it on the first two. The fused step is not timed on CUDA and Strata was not rerun that day.
+- Tests: with `QW_TAIL_SKIP=0` the real model passes on cpu, vulkan and cuda; the tiny model as before.

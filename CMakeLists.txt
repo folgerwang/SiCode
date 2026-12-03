@@ -105,6 +105,7 @@ if(QW_VULKAN)
         "q4_hc_norm|q4_hc.comp|-DHC_NORM"
         "q4_hc_mix|q4_hc.comp|-DHC_MIX"
         "q4_hc_combine|q4_hc.comp|-DHC_COMBINE"
+        "q4_hc_step|q4_hc.comp|-DHC_STEP"
         "q4_ple_gate|q4_ple.comp|-DPLE_GATE"
         "q4_ple_conv|q4_ple.comp|-DPLE_CONV"
         "gated_norm_sigmoid|gated_norm.comp|-DGATE_SIGMOID"

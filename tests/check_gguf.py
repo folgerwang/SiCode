@@ -16,9 +16,12 @@ backends = sys.argv[2].split(",") if len(sys.argv) > 2 else ["cpu", "vulkan"]
 def top10(out):
     return [(int(a), float(b)) for a, b in (l.split() for l in out.splitlines() if len(l.split()) == 2 and l[0].isdigit())]
 
+# QW_TAIL_SKIP leaves out weakly routed missed experts on the GPU backends; the comparison is of the exact path.
+env = dict(os.environ, QW_TAIL_SKIP=os.environ.get("QW_TAIL_SKIP", "0"))
+
 def run(model, be, ids, split, ctx):
     r = subprocess.run([exe, "--model", model, "--backend", be, "--eval", ids, "--eval-split", str(split), "--ctx", str(ctx),
-                        "--no-stats"], capture_output=True, text=True)
+                        "--no-stats"], capture_output=True, text=True, env=env)
     got = top10(r.stdout)
     if len(got) != 10: print(f"{be} split={split}: FAILED\n{r.stderr[-2000:]}")
     return got

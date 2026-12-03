@@ -4,34 +4,129 @@
 //   HC_COMBINE  x[t][s]  += 2 * sigmoid(inj[t][s] / hc) * blk[t]       thread = (dim, token)
 //   HC_CAT      out[t][s] = (e[t] | h[t][s]), rows of 2 * dim          thread = (2 * dim, token * hc + stream)
 //               (input of the MTP draft block's eh projection)
+//   HC_STEP     decode path (hc <= 4, dim <= 4096), workgroup = (token, stream): an optional HC_COMBINE of the
+//               block before (inj_in, blk), then HC_NORM, then this stream's part of the mixer's injection
+//               logits, inj_out[t][s][j] = sum_d W[j][s][d] * out[t][s][d] (W plain floats, hc rows of hc * dim;
+//               the logit of stream j is the sum of the parts over s). Three dispatches in one.
 #version 460
 #include "common.glsl"
 
 layout(local_size_x = 256) in;
+#ifdef HC_STEP
+layout(push_constant) uniform PC {
+    uint64_t a, b, c;  // x, w, out
+    uint64_t winj, inj_out, inj_in, blk;  // 0 = no injection logits / no combine first
+    uint dim, hc;
+    float eps;
+} pc;
+shared float red8[8], redj[4][8];
+#else
 layout(push_constant) uniform PC {
     uint64_t a, b, c;  // NORM: x, w, out | MIX: xnorm, gate, out | COMBINE: x, inj, blk | CAT: e, h, out
     uint dim, hc;
     float eps;
 } pc;
+#endif
 
 #ifdef HC_NORM
 shared float red[8];
 #endif
 
 void main() {
-#if defined(HC_NORM)
+#if defined(HC_STEP)
+    // Every thread reads its (up to 16) elements first and uses them afterwards: a thread stalls on a read whose
+    // value the next instruction needs, so a loop that reads and uses element after element pays one memory
+    // latency per element.
+    const uint t = gl_WorkGroupID.x, s = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const bool pre = pc.inj_in != 0ul, inj = pc.winj != 0ul;
+    F32 x = F32(pc.a + uint64_t(t * pc.hc + s) * pc.dim * 4u), o = F32(pc.c + uint64_t(t * pc.hc + s) * pc.dim * 4u);
+    F32 w = F32(pc.b + uint64_t(s) * pc.dim * 4u);
+    float coef = 0.0;
+    if (pre) {  // the logits of the mixer before, as its per-stream parts
+        F32 ji = F32(pc.inj_in + uint64_t(t) * pc.hc * pc.hc * 4u);
+        float lg = 0.0;
+        [[unroll]] for (uint k = 0; k < 4u; k++) lg += k < pc.hc ? ji.v[k * pc.hc + s] : 0.0;
+        coef = 2.0 * sigmoid(lg / float(pc.hc));
+    }
+    float xv[16], wv[16], bv[16];
+    [[unroll]] for (uint k = 0; k < 16u; k++) {
+        const uint i = tid + 256u * k;
+        const bool ok = i < pc.dim;
+        xv[k] = ok ? x.v[i] : 0.0;
+        wv[k] = ok ? w.v[i] : 0.0;
+        bv[k] = ok && pre ? F32(pc.blk).v[t * pc.dim + i] : 0.0;
+    }
+    float wj[4][16];
+    const uint hcd = pc.hc * pc.dim;
+    [[unroll]] for (uint j = 0; j < 4u; j++) {
+        [[unroll]] for (uint k = 0; k < 16u; k++) {
+            const uint i = tid + 256u * k;
+            wj[j][k] = inj && j < pc.hc && i < pc.dim ? F32(pc.winj).v[j * hcd + s * pc.dim + i] : 0.0;
+        }
+    }
+    float ss = 0.0;
+    [[unroll]] for (uint k = 0; k < 16u; k++) {
+        xv[k] += coef * bv[k];
+        ss += xv[k] * xv[k];
+    }
+    if (pre) {
+        [[unroll]] for (uint k = 0; k < 16u; k++) {
+            const uint i = tid + 256u * k;
+            if (i < pc.dim) x.v[i] = xv[k];
+        }
+    }
+    ss = subgroupAdd(ss);
+    if (lane == 0u) red8[sg] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) tot += red8[i];
+    const float r = inversesqrt(tot / float(pc.dim) + pc.eps);
+    float p[4];
+    [[unroll]] for (uint j = 0; j < 4u; j++) p[j] = 0.0;
+    [[unroll]] for (uint k = 0; k < 16u; k++) {
+        const uint i = tid + 256u * k;
+        const float v = xv[k] * r * wv[k];
+        if (i < pc.dim) o.v[i] = v;
+        [[unroll]] for (uint j = 0; j < 4u; j++) p[j] += wj[j][k] * v;
+    }
+    if (inj) {  // this stream's part of the logits: inj_out[t][s][j]
+        [[unroll]] for (uint j = 0; j < 4u; j++) {
+            const float rj = subgroupAdd(p[j]);
+            if (lane == 0u) redj[j][sg] = rj;
+        }
+        barrier();
+        if (tid < pc.hc) {
+            float tj = 0.0;
+            for (uint i = 0; i < gl_NumSubgroups; i++) tj += redj[tid][i];
+            F32(pc.inj_out).v[(t * pc.hc + s) * pc.hc + tid] = tj;
+        }
+    }
+#elif defined(HC_NORM)
     const uint t = gl_WorkGroupID.x, s = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
     F32 x = F32(pc.a + uint64_t(t * pc.hc + s) * pc.dim * 4u);
+    F32 o = F32(pc.c + uint64_t(t * pc.hc + s) * pc.dim * 4u), w = F32(pc.b + uint64_t(s) * pc.dim * 4u);
+    // all reads first: a thread stalls on every read whose value the next instruction needs
+    float xv[16], wv[16];
+    [[unroll]] for (uint k = 0; k < 16u; k++) {
+        const uint i = tid + 256u * k;
+        xv[k] = i < pc.dim ? x.v[i] : 0.0;
+        wv[k] = i < pc.dim ? w.v[i] : 0.0;
+    }
     float ss = 0.0;
-    for (uint i = tid; i < pc.dim; i += 256u) ss += x.v[i] * x.v[i];
+    [[unroll]] for (uint k = 0; k < 16u; k++) ss += xv[k] * xv[k];
+    for (uint i = tid + 4096u; i < pc.dim; i += 256u) ss += x.v[i] * x.v[i];
     ss = subgroupAdd(ss);
     if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ss;
     barrier();
     float tot = 0.0;
     for (uint i = 0; i < gl_NumSubgroups; i++) tot += red[i];
     const float r = inversesqrt(tot / float(pc.dim) + pc.eps);
-    F32 o = F32(pc.c + uint64_t(t * pc.hc + s) * pc.dim * 4u), w = F32(pc.b + uint64_t(s) * pc.dim * 4u);
-    for (uint i = tid; i < pc.dim; i += 256u) o.v[i] = x.v[i] * r * w.v[i];
+    [[unroll]] for (uint k = 0; k < 16u; k++) {
+        const uint i = tid + 256u * k;
+        if (i < pc.dim) o.v[i] = xv[k] * r * wv[k];
+    }
+    for (uint i = tid + 4096u; i < pc.dim; i += 256u) o.v[i] = x.v[i] * r * w.v[i];
 #elif defined(HC_MIX)
     const uint d = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
     if (d >= pc.dim) return;

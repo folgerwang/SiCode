@@ -75,6 +75,7 @@ struct PcQuantX { uint64_t x, xq, xs; uint32_t cols, x_stride, n; };
 struct PcMatDp4a { uint64_t w1, s1, w2, s2, xq, xs, y; uint32_t rows, cols, n, y_stride, post; float post_scale; };
 struct PcExpert { uint64_t table, toks, x, y; uint32_t woff1, soff1, woff2, soff2, rows, cols, x_stride, y_stride, x_mode; };
 struct PcHc { uint64_t a, b, c; uint32_t dim, hc; float eps; };
+struct PcHcStep { uint64_t a, b, c, winj, inj_out, inj_in, blk; uint32_t dim, hc; float eps; };
 struct PcPleGate { uint64_t key, value, x, wk, wq, wc, gated, pad; uint32_t dim, hc, hist; float eps; };
 struct PcPleConv { uint64_t x, gated, pad, w; uint32_t width, kernel, dil, hist; };
 struct PcNorm { uint64_t x, delta, w, out; uint32_t dim; float eps; };
@@ -88,7 +89,7 @@ struct PcAttnCombine { uint64_t part, qg, out; uint32_t n_heads, n_split; };
 struct PcRoute { uint64_t logits, sel, selw; uint32_t n_experts, top_k; };
 struct PcGroup { uint64_t sel, selw, loc, entries, toks, comb, args; uint32_t n_sel, top_k, n_experts, chunk, gx_up, gx_down; };
 struct PcCombine { uint64_t x, sgate, sy, ey, table; uint32_t dim, top_k; };
-struct PcMoeCombineHc { uint64_t x, inj, sgate, sy, ey, cy16, row_ids, selw; uint32_t dim, hc, top_k, gpu_rows; };
+struct PcMoeCombineHc { uint64_t x, inj, sgate, sy, ey, cy16, row_ids, selw; uint32_t dim, hc, top_k, gpu_rows, inj_parts; };
 struct PcCombW { uint64_t comb, selw; uint32_t n; };
 
 struct ExpertEntry { uint64_t base; uint32_t start, count; };  // matches `Entry` in the expert shaders
@@ -237,6 +238,8 @@ public:
         if (stream_thread_.joinable()) { stream_synced(INT_MAX); stream_thread_.join(); }
         std::fprintf(stderr, "[vulkan] expert lookups: %llu on the GPU (cached), %llu on the CPU; %llu cache fills\n",
                      (unsigned long long)hits_, (unsigned long long)misses_, (unsigned long long)fills_);
+        std::fprintf(stderr, "[vulkan] %llu experts computed on the CPU; %llu lookups left out (QW_TAIL_SKIP=%d)\n",
+                     (unsigned long long)cpu_exp_n_, (unsigned long long)skipped_, tail_skip_);
         if (xcopied_)
             std::fprintf(stderr, "[vulkan] %llu more lookups on the GPU from experts copied for one layer; %llu experts copied inside a layer "
                                  "(%.0f%% of a layer's missed experts on average)\n",
@@ -250,6 +253,9 @@ public:
             std::fprintf(stderr, "[vulkan] moe time: %.2fs waiting for the GPU, %.2fs CPU experts, %.2fs cache fills\n", t_gpu_, t_cpu_, t_fill_);
             std::fprintf(stderr, "[vulkan] of the CPU time: %.2fs tables, %.2fs submit; pass tail (output head and final wait) %.2fs\n",
                          t_tab_, t_sub_, t_tail_);
+            std::fprintf(stderr, "[vulkan] host: %.2fs recording a layer's commands, %.2fs in %llu submits before a wait; "
+                                 "the GPU part outlasted the CPU part %llu times, %.2fs (QW_PROFILE=3)\n",
+                         t_rec_, gpu_.t_submit_, (unsigned long long)gpu_.n_submit_, (unsigned long long)n_lag_, t_lag_);
             std::fprintf(stderr, "[vulkan] outside the moe: %.2fs embeddings; sparse attention %.2fs GPU wait, %.2fs selection, %.2fs key update\n",
                          t_emb_, t_qwait_, t_qsel_, t_qupd_);
             // the hit rate a cache of this size would have had with this session's hottest experts in it
@@ -429,6 +435,11 @@ private:
     int ple_hist_ = 0, mask_words_ = 1;
 
     // activations (device local)
+    // The injection logits live in inj_ and inj2_ in turn (inj_cur_ = the latest), so that one dispatch can
+    // read a mixer's logits and write the next one's. QW_HC_FUSE=0 keeps the separate hyper-connection steps.
+    Ptr inj2_, inj_cur_;
+    bool inj_parts_ = false;                  // inj_cur_ holds per-stream parts [t][s][j] (written by q4_hc_step)
+    bool hc_fuse_ = !(std::getenv("QW_HC_FUSE") && std::atoi(std::getenv("QW_HC_FUSE")) == 0);
     Ptr x_, xnorm_, gate_, lo_, inj_, xn_, mix_, qkv_, z_, a_, b_, core_, qg_, kb_, vb_, qo_, att_, part_, sact_, sy_, sgate_, act_, ey_, cy16_;
     Ptr rlogits_, selw_, comb_, sel_, logits_, emb_, pkey_, pval_, pgated_, ppad_, xq_, xs_;
     bool use_dp4a_ = false, qx_valid_ = false;
@@ -484,6 +495,10 @@ private:
     std::future<void> fill_job_;              // the repack; valid until the upload has been started
     std::atomic<bool> fill_repacked_{false};
     double t_tab_ = 0, t_sub_ = 0, t_tail_ = 0;
+    double t_rec_ = 0, t_lag_ = 0;            // recording between two layers' syncs; GPU part outlasting the CPU part
+    uint64_t n_lag_ = 0;
+    bool prof_lag_ = std::getenv("QW_PROFILE") && std::atoi(std::getenv("QW_PROFILE")) >= 3;
+    std::chrono::steady_clock::time_point moe_end_{};
     // Long prompts (stream_prepare .. stream_give_back): chunks of up to NMAX tokens, the uncached experts of
     // every layer streamed into one of two VRAM regions a layer ahead of the trunk.
     int stream_min_ = STREAM_MIN, stream_chunk_ = NMAX, stream_threads_ = 12;
@@ -526,6 +541,14 @@ private:
     struct XCopy { Buf* dst; VkDeviceSize doff; int e; };
     std::vector<XCopy> xcopies_;
     uint64_t direct_ = 0, xcopied_ = 0;       // lookups served from the scratch region; experts copied in a layer
+    // QW_TAIL_SKIP=N (Strata's "route tail skip", where N = 7 is the default): a missed expert that every token of
+    // the pass routes at rank N or lower (1 = the strongest of the top_k) is left out instead of computed. At 7
+    // that is about 40% of the missed experts in generation, for about a sixth more speed. Off by default: in 25
+    // contexts the next token changed in 4 and the top logits moved by 1.1 to 9.4 (CLAUDE.md).
+    int tail_skip_ = std::getenv("QW_TAIL_SKIP") ? std::atoi(std::getenv("QW_TAIL_SKIP")) : 0;
+    std::vector<uint8_t> xskip_;
+    std::vector<int> xskip_idx_;
+    uint64_t skipped_ = 0, cpu_exp_n_ = 0;    // lookups left out; experts (not lookups) computed on the CPU
 
     // ---- setup ----------------------------------------------------------------------------
     // Q8_0 goes up planar; anything else is dequantized to f32 (only small / float tensors in practice).
@@ -718,7 +741,9 @@ private:
         xnorm_ = act(n * HC);
         gate_ = act(n * HC);
         lo_ = act(n * c_.hc_rank);
-        inj_ = act(n * c_.hc);
+        inj_ = act(n * c_.hc * c_.hc);  // room for the per-stream parts of the fused step
+        inj2_ = act(n * c_.hc * c_.hc);
+        inj_cur_ = inj_;
         xn_ = act(n * H);
         mix_ = act(n * H);
         qkv_ = act(n * c_.conv_dim());
@@ -1387,14 +1412,41 @@ private:
     }
 
     // Mixes the residual streams at x[n][hc][H] into the block input xn_[n][H]; inj_ gets the injection logits.
-    void hc_mix(const GHc& h, uint64_t x, int n) {
+    // combine: first add the block output mix_ into the streams with the logits of the mixer before (hc_combine).
+    void hc_mix(const GHc& h, uint64_t x, int n, bool combine = false) {
         qx_valid_ = false;
         const int H = c_.hidden, HC = c_.hc_dim();
+        const Ptr inj_in = inj_cur_, inj_out = inj_cur_.addr() == inj_.addr() ? inj2_ : inj_;
+        // decode: the combine, the norm and the injection logits in one dispatch (q4_hc_step)
+        const bool fuse = hc_fuse_ && n < GEMM_MIN && !use_dp4a_ && c_.hc <= 4 && H <= 4096 && !(h.has_inject && h.inject.q8);
+        if (fuse) {
+            PcHcStep ps{x, h.norm.addr(), xnorm_.addr(), h.has_inject ? h.inject.w.addr() : 0, inj_out.addr(),
+                        combine ? inj_in.addr() : 0, mix_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
+            gpu_.dispatch("q4_hc_step", ps, n, c_.hc);
+            gpu_.barrier();
+            if (h.has_inject) { inj_cur_ = inj_out; inj_parts_ = true; }
+            mat(h.down, xnorm_.addr(), lo_.addr(), n, HC, 1, 1.0f / c_.hc, "hc_down");
+            gpu_.barrier();
+            qx_valid_ = false;
+            mat(h.up, lo_.addr(), gate_.addr(), n, c_.hc_rank, 0, 0, "hc_up");
+            gpu_.barrier();
+            PcHc pm{xnorm_.addr(), gate_.addr(), xn_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
+            gpu_.dispatch("q4_hc_mix", pm, groups(H, 256), n);
+            gpu_.barrier();
+            qx_valid_ = false;
+            return;
+        }
+        if (combine && inj_parts_) throw std::runtime_error("hyper-connection mixers of one block differ in format");
+        if (combine) hc_combine(x, n);
         PcHc pn{x, h.norm.addr(), xnorm_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
         gpu_.dispatch("q4_hc_norm", pn, n, c_.hc);
         gpu_.barrier();
         mat(h.down, xnorm_.addr(), lo_.addr(), n, HC, 1, 1.0f / c_.hc, "hc_down");
-        if (h.has_inject) mat(h.inject, xnorm_.addr(), inj_.addr(), n, HC, 0, 0, "hc_inject");
+        if (h.has_inject) {
+            mat(h.inject, xnorm_.addr(), inj_out.addr(), n, HC, 0, 0, "hc_inject");
+            inj_cur_ = inj_out;
+            inj_parts_ = false;
+        }
         gpu_.barrier();
         qx_valid_ = false;
         mat(h.up, lo_.addr(), gate_.addr(), n, c_.hc_rank, 0, 0, "hc_up");
@@ -1404,9 +1456,9 @@ private:
         gpu_.barrier();
         qx_valid_ = false;
     }
-    // x[t][s] += 2 * sigmoid(inj_[t][s] / hc) * mix_[t]
+    // x[t][s] += 2 * sigmoid(inj[t][s] / hc) * mix_[t]
     void hc_combine(uint64_t x, int n) {
-        PcHc pc{x, inj_.addr(), mix_.addr(), (uint32_t)c_.hidden, (uint32_t)c_.hc, c_.rms_eps};
+        PcHc pc{x, inj_cur_.addr(), mix_.addr(), (uint32_t)c_.hidden, (uint32_t)c_.hc, c_.rms_eps};
         gpu_.dispatch("q4_hc_combine", pc, groups(c_.hidden, 256), n);
         gpu_.barrier();
     }
@@ -1548,6 +1600,7 @@ private:
         gpu_.copy(xn_.b, xn_.off, hxn_, 0, (VkDeviceSize)n * H * 4);
         gpu_.barrier();
         auto tp0 = std::chrono::steady_clock::now();
+        if (moe_end_.time_since_epoch().count()) t_rec_ += std::chrono::duration<double>(tp0 - moe_end_).count();
         gpu_.submit_wait();
         auto tp1 = std::chrono::steady_clock::now();
         // the uncached experts of this layer are streamed: a trunk layer of a streamed pass, or the draft block
@@ -1581,6 +1634,9 @@ private:
         uint32_t ne = 0, row = 0;
         cpu_experts_.clear();
         const bool direct = xscratch_ && !st && !victims_.empty();
+        const bool skip = tail_skip_ > 0 && !st;
+        if (skip) xskip_.assign(E, 0);
+        xskip_idx_.clear();
         xcopies_.clear();
         xmiss_.clear();
         for (int e = 0; e < E; e++) {
@@ -1590,6 +1646,11 @@ private:
             recent_[key] += (uint32_t)per_[e].size();
             if (ema_ > 0) heat_[key] += (float)per_[e].size();
             if (use_pred_) pass_used_.push_back({key, (uint32_t)per_[e].size()});
+            if (skip && where_[key].first < 0) {
+                bool tail = true;
+                for (int i : per_[e]) if (i % TK + 1 < tail_skip_) { tail = false; break; }
+                if (tail) { xskip_[e] = 1; continue; }
+            }
             if (!direct) continue;
             if (where_[key].first < 0) xmiss_.push_back(e);
             else slots_[where_[key].first][where_[key].second].tick = tick_;
@@ -1635,6 +1696,12 @@ private:
             if (per_[e].empty()) continue;
             const int key = l * E + e;
             uint64_t base;
+            if (skip && xskip_[e]) {
+                if (!direct) pending_.push_back(key);
+                skipped_ += per_[e].size();
+                xskip_idx_.insert(xskip_idx_.end(), per_[e].begin(), per_[e].end());
+                continue;
+            }
             if (xd && where_[key].first < 0 && xbase_[e]) {
                 direct_ += per_[e].size();
                 base = xbase_[e];
@@ -1705,6 +1772,7 @@ private:
         // CPU: the other experts, straight from the mapped weights; pack output to fp16 for 2x less PCIe traffic
         size_t rows_cpu = 0;
         for (int e : cpu_experts_) rows_cpu += per_[e].size();
+        cpu_exp_n_ += cpu_experts_.size();
         if (rows_cpu) {
             const float* xn = (const float*)hxn_->map;
             cg_.resize(rows_cpu * I);
@@ -1749,6 +1817,12 @@ private:
         }
         t_gpu_ += std::chrono::duration<double>(tp1 - tp0).count();
         t_cpu_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp1).count();
+        if (prof_lag_) {  // QW_PROFILE=3: how long the GPU part of the layer runs on after the CPU part
+            const auto tl0 = std::chrono::steady_clock::now();
+            if (!gpu_.chain_done()) n_lag_++;
+            while (!gpu_.chain_done()) {}
+            t_lag_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
+        }
         if (direct && !xmiss_.empty()) {
             if (xdirect_tune_)
                 xdirect_frac_ = std::max(0.05f, std::min(0.95f, xdirect_frac_ + (gpu_.chain_done() ? 0.02f : -0.01f)));
@@ -1757,13 +1831,20 @@ private:
         }
 
         // GPU: upload fp16 CPU rows + row_ids, then run fused combine + hyper-connection injection
-        if (rows_cpu) gpu_.copy(hcy_, 0, cy16_.b, cy16_.off, (VkDeviceSize)rows_cpu * H * 2);
+        size_t rows_up = rows_cpu;
+        if (!xskip_idx_.empty()) {  // the lookups left out read a row of zeros behind the CPU rows
+            std::memset(hcy_->map + rows_cpu * H * 2, 0, (size_t)H * 2);
+            for (int i : xskip_idx_) comb[i] = gpu_rows + (uint32_t)rows_cpu;
+            rows_up++;
+        }
+        if (rows_up) gpu_.copy(hcy_, 0, cy16_.b, cy16_.off, (VkDeviceSize)rows_up * H * 2);
         gpu_.copy(htab_, htab_comb_, comb_.b, comb_.off, (VkDeviceSize)n * TK * 4);
         gpu_.barrier();
-        PcMoeCombineHc pc{x_addr, inj_.addr(), sgate_.addr(), sy_.addr(), ey_.addr(), cy16_.addr(), comb_.addr(),
-                          selw_.addr(), (uint32_t)H, (uint32_t)c_.hc, (uint32_t)TK, gpu_rows};
+        PcMoeCombineHc pc{x_addr, inj_cur_.addr(), sgate_.addr(), sy_.addr(), ey_.addr(), cy16_.addr(), comb_.addr(),
+                          selw_.addr(), (uint32_t)H, (uint32_t)c_.hc, (uint32_t)TK, gpu_rows, inj_parts_ ? 1u : 0u};
         gpu_.dispatch("q4_moe_combine_hc", pc, groups(H, 256), n);
         gpu_.barrier();
+        moe_end_ = std::chrono::steady_clock::now();
     }
 
     // One trunk pass over n tokens. logits: of the last token, or with `spec` (a speculative pass of at most
@@ -1881,8 +1962,7 @@ private:
             hc_mix(g.hc_attn, x_.addr(), n);
             if (w_.layers[l].full_attn) attention(l, n, pos_, deferred);
             else deltanet(l, n, spec && n > 1);
-            hc_combine(x_.addr(), n);
-            hc_mix(g.hc_ffn, x_.addr(), n);
+            hc_mix(g.hc_ffn, x_.addr(), n, true);
             moe(l, n, x_.addr());
         }
         const int n_out = spec ? n : 1;
@@ -1946,8 +2026,7 @@ private:
         std::vector<int> deferred;
         hc_mix(g.hc_attn, mx_.addr(), n);
         attention(l, n, p0, deferred);
-        hc_combine(mx_.addr(), n);
-        hc_mix(g.hc_ffn, mx_.addr(), n);
+        hc_mix(g.hc_ffn, mx_.addr(), n, true);
         moe(l, n, mx_.addr());
         if (logits) {
             hc_mix(mtp_head_, mx_.addr() + (uint64_t)(n - 1) * HC * 4, 1);

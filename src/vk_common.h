@@ -337,12 +337,17 @@ public:
     }
     // Submit without waiting (the CPU can work meanwhile); wait() must follow before the next begin().
     void submit() {
+        const auto t0 = std::chrono::steady_clock::now();
         VK_CHECK(vkEndCommandBuffer(cmd_));
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd_;
         VK_CHECK(vkQueueSubmit(queue_, 1, &si, fence_));
+        t_submit_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        n_submit_++;
     }
+    double t_submit_ = 0;   // seconds inside submit() (QW_PROFILE)
+    uint64_t n_submit_ = 0;
     // Submits the recorded commands without waiting and starts recording the ones that run after them (on a
     // second command buffer); the next submit_wait() covers both. The CPU can work while the first part runs.
     void submit_chain() {

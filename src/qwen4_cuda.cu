@@ -776,6 +776,78 @@ __global__ void q4_hc_norm_kernel(const float* x, const float* w, float* out, ui
     for (uint32_t i = tid; i < dim; i += 256u) o[i] = xr[i] * r * wr[i];
 }
 
+// An optional hc_combine of the block before (inj_in, blk), the norm, and this stream's part of the mixer's
+// injection logits, inj_out[t][s][j] = sum_d winj[j][s][d] * out[t][s][d] (the logit of stream j is the sum of the
+// parts over s): three launches in one (see HC_STEP in shaders/q4_hc.comp). hc <= 4, dim <= 4096.
+__global__ void q4_hc_step_kernel(float* x, const float* w, float* out, const float* winj, float* inj_out,
+                                  const float* inj_in, const float* blk, uint32_t dim, uint32_t hc, float eps) {
+    __shared__ float red[8];
+    __shared__ float redj[4][8];
+    const uint32_t t = blockIdx.x, s = blockIdx.y, tid = threadIdx.x;
+    float* xr = x + (uint64_t)(t * hc + s) * dim;
+    float* o = out + (uint64_t)(t * hc + s) * dim;
+    const float* wr = w + (uint64_t)s * dim;
+    float coef = 0.0f;
+    if (inj_in) {
+        float lg = 0.0f;
+        for (uint32_t k = 0; k < hc; k++) lg += inj_in[(t * hc + k) * hc + s];
+        coef = 2.0f * d_sigmoid(lg / (float)hc);
+    }
+    float xv[16], wv[16], bv[16], wj[4][16];
+#pragma unroll
+    for (uint32_t k = 0; k < 16u; k++) {
+        const uint32_t i = tid + 256u * k;
+        const bool ok = i < dim;
+        xv[k] = ok ? xr[i] : 0.0f;
+        wv[k] = ok ? wr[i] : 0.0f;
+        bv[k] = ok && inj_in ? blk[(uint64_t)t * dim + i] : 0.0f;
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; j++)
+            wj[j][k] = winj && j < hc && ok ? winj[(uint64_t)j * hc * dim + (uint64_t)s * dim + i] : 0.0f;
+    }
+    float ss = 0.0f;
+#pragma unroll
+    for (uint32_t k = 0; k < 16u; k++) {
+        xv[k] += coef * bv[k];
+        ss += xv[k] * xv[k];
+    }
+    if (inj_in) {
+#pragma unroll
+        for (uint32_t k = 0; k < 16u; k++) {
+            const uint32_t i = tid + 256u * k;
+            if (i < dim) xr[i] = xv[k];
+        }
+    }
+    ss = warp_sum(ss);
+    if ((tid & 31u) == 0u) red[tid >> 5] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (uint32_t i = 0; i < 8u; i++) tot += red[i];
+    const float r = rsqrtf(tot / (float)dim + eps);
+    float pj[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (uint32_t k = 0; k < 16u; k++) {
+        const uint32_t i = tid + 256u * k;
+        const float v = xv[k] * r * wv[k];
+        if (i < dim) o[i] = v;
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; j++) pj[j] += wj[j][k] * v;
+    }
+    if (winj) {
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; j++) {
+            const float rj = warp_sum(pj[j]);
+            if ((tid & 31u) == 0u) redj[j][tid >> 5] = rj;
+        }
+        __syncthreads();
+        if (tid < hc) {
+            float tj = 0.0f;
+            for (uint32_t i = 0; i < 8u; i++) tj += redj[tid][i];
+            inj_out[(t * hc + s) * hc + tid] = tj;
+        }
+    }
+}
+
 __global__ void q4_hc_mix_kernel(const float* xnorm, const float* gate, float* out, uint32_t dim, uint32_t hc) {
     const uint32_t d = blockIdx.x * 256u + threadIdx.x, t = blockIdx.y;
     if (d >= dim) return;
@@ -1227,7 +1299,7 @@ __global__ void moe_route_kernel(const float* logits, uint32_t* sel, float* selw
 
 __global__ void moe_combine_hc_kernel(float* x, const float* inj, const float* sgate, const float* sy,
                                       const float* ey, const __half* cy16, const uint32_t* row_ids, const float* selw,
-                                      uint32_t dim, uint32_t hc, uint32_t top_k, uint32_t gpu_rows) {
+                                      uint32_t dim, uint32_t hc, uint32_t top_k, uint32_t gpu_rows, uint32_t inj_parts) {
     const uint32_t d = blockIdx.x * 256u + threadIdx.x, t = blockIdx.y;
     if (d >= dim) return;
     float blk = d_sigmoid(sgate[t]) * sy[(uint64_t)t * dim + d];
@@ -1240,8 +1312,16 @@ __global__ void moe_combine_hc_kernel(float* x, const float* inj, const float* s
         blk += w * v;
     }
     float* xr = x + (uint64_t)t * hc * dim;
-    for (uint32_t s = 0; s < hc; s++)
-        xr[s * dim + d] += 2.0f * d_sigmoid(inj[t * hc + s] / (float)hc) * blk;
+    for (uint32_t s = 0; s < hc; s++) {
+        float lg;
+        if (inj_parts) {  // per-stream parts [t][k][s] written by q4_hc_step_kernel
+            lg = 0.0f;
+            for (uint32_t k = 0; k < hc; k++) lg += inj[(t * hc + k) * hc + s];
+        } else {
+            lg = inj[t * hc + s];
+        }
+        xr[s * dim + d] += 2.0f * d_sigmoid(lg / (float)hc) * blk;
+    }
 }
 
 // =============================================================================================
@@ -1376,6 +1456,8 @@ public:
         cudaDeviceSynchronize();
         std::fprintf(stderr, "[cuda] expert lookups: %llu on the GPU (cached), %llu on the CPU; %llu cache fills\n",
                      (unsigned long long)hits_, (unsigned long long)misses_, (unsigned long long)fills_);
+        std::fprintf(stderr, "[cuda] %llu experts computed on the CPU; %llu lookups left out (QW_TAIL_SKIP=%d)\n",
+                     (unsigned long long)cpu_exp_n_, (unsigned long long)skipped_, tail_skip_);
         if (xcopied_)
             std::fprintf(stderr, "[cuda] %llu more lookups on the GPU from experts copied for one layer; %llu experts copied inside a layer "
                                  "(%.0f%% of a layer's missed experts on average)\n",
@@ -1797,7 +1879,9 @@ private:
         xnorm_ = act(n * HC);
         gate_ = act(n * HC);
         lo_ = act(n * c_.hc_rank);
-        inj_ = act(n * c_.hc);
+        inj_ = act(n * c_.hc * c_.hc);  // room for the per-stream parts of the fused step
+        inj2_ = act(n * c_.hc * c_.hc);
+        inj_cur_ = inj_;
         xn_ = act(n * H);
         mix_ = act(n * H);
         qkv_ = act(n * c_.conv_dim());
@@ -2464,14 +2548,34 @@ private:
         }
     }
 
-    void hc_mix(const CHc& h, uint64_t x, int n) {
+    // combine: first add the block output mix_ into the streams with the logits of the mixer before (hc_combine).
+    void hc_mix(const CHc& h, uint64_t x, int n, bool combine = false) {
         qx_valid_ = false;
         const int H = c_.hidden, HC = c_.hc_dim();
-        q4_hc_norm_kernel<<<dim3(n, c_.hc), 256, 0, stream_>>>(
-            reinterpret_cast<const float*>(x), reinterpret_cast<const float*>(h.norm),
-            reinterpret_cast<float*>(xnorm_), H, c_.hc, c_.rms_eps);
-        mat(h.down, xnorm_, lo_, n, HC, 1, 1.0f / c_.hc);
-        if (h.has_inject) mat(h.inject, xnorm_, inj_, n, HC);
+        const uint64_t inj_in = inj_cur_, inj_out = inj_cur_ == inj_ ? inj2_ : inj_;
+        // decode: the combine, the norm and the injection logits in one launch
+        const bool fuse = hc_fuse_ && !use_graph_ && n < GEMM_MIN && c_.hc <= 4 && H <= 4096 && !(h.has_inject && h.inject.q8);
+        if (fuse) {
+            q4_hc_step_kernel<<<dim3(n, c_.hc), 256, 0, stream_>>>(
+                reinterpret_cast<float*>(x), reinterpret_cast<const float*>(h.norm), reinterpret_cast<float*>(xnorm_),
+                h.has_inject ? reinterpret_cast<const float*>(h.inject.w) : nullptr, reinterpret_cast<float*>(inj_out),
+                combine ? reinterpret_cast<const float*>(inj_in) : nullptr, reinterpret_cast<const float*>(mix_),
+                H, c_.hc, c_.rms_eps);
+            if (h.has_inject) { inj_cur_ = inj_out; inj_parts_ = true; }
+            mat(h.down, xnorm_, lo_, n, HC, 1, 1.0f / c_.hc);
+        } else {
+            if (combine && inj_parts_) throw std::runtime_error("hyper-connection mixers of one block differ in format");
+            if (combine) hc_combine(x, n);
+            q4_hc_norm_kernel<<<dim3(n, c_.hc), 256, 0, stream_>>>(
+                reinterpret_cast<const float*>(x), reinterpret_cast<const float*>(h.norm),
+                reinterpret_cast<float*>(xnorm_), H, c_.hc, c_.rms_eps);
+            mat(h.down, xnorm_, lo_, n, HC, 1, 1.0f / c_.hc);
+            if (h.has_inject) {
+                mat(h.inject, xnorm_, inj_out, n, HC);
+                inj_cur_ = inj_out;
+                inj_parts_ = false;
+            }
+        }
         qx_valid_ = false;
         mat(h.up, lo_, gate_, n, c_.hc_rank);
         q4_hc_mix_kernel<<<dim3(groups(H, 256), n), 256, 0, stream_>>>(
@@ -2482,7 +2586,7 @@ private:
 
     void hc_combine(uint64_t x, int n) {
         q4_hc_combine_kernel<<<dim3(groups(c_.hidden, 256), n), 256, 0, stream_>>>(
-            reinterpret_cast<float*>(x), reinterpret_cast<const float*>(inj_),
+            reinterpret_cast<float*>(x), reinterpret_cast<const float*>(inj_cur_),
             reinterpret_cast<const float*>(mix_), c_.hidden, c_.hc);
     }
 
@@ -2689,6 +2793,9 @@ private:
         uint32_t ne = 0, row = 0;
         cpu_experts_.clear();
         const bool direct = xscratch_ && !st && !victims_.empty();
+        const bool skip = tail_skip_ > 0 && !st;
+        if (skip) xskip_.assign(E, 0);
+        xskip_idx_.clear();
         xcopies_.clear();
         xmiss_.clear();
         for (int e = 0; e < E; e++) {
@@ -2698,6 +2805,11 @@ private:
             recent_[key] += (uint32_t)per_[e].size();
             if (ema_ > 0) heat_[key] += (float)per_[e].size();
             if (use_pred_) pass_used_.push_back({key, (uint32_t)per_[e].size()});
+            if (skip && where_[key].first < 0) {
+                bool tail = true;
+                for (int i : per_[e]) if (i % TK + 1 < tail_skip_) { tail = false; break; }
+                if (tail) { xskip_[e] = 1; continue; }
+            }
             if (!direct) continue;
             if (where_[key].first < 0) xmiss_.push_back(e);
             else slots_[where_[key].first][where_[key].second].tick = tick_;
@@ -2741,6 +2853,12 @@ private:
             if (per_[e].empty()) continue;
             const int key = l * E + e;
             uint64_t base;
+            if (skip && xskip_[e]) {
+                if (!direct) pending_.push_back(key);
+                skipped_ += per_[e].size();
+                xskip_idx_.insert(xskip_idx_.end(), per_[e].begin(), per_[e].end());
+                continue;
+            }
             if (xd && where_[key].first < 0 && xbase_[e]) {
                 direct_ += per_[e].size();
                 base = xbase_[e];
@@ -2796,6 +2914,7 @@ private:
         // CPU: compute uncached experts directly from mmapped GGUF; pack output to fp16 for 2x less PCIe traffic
         size_t rows_cpu = 0;
         for (int e : cpu_experts_) rows_cpu += per_[e].size();
+        cpu_exp_n_ += cpu_experts_.size();
         if (rows_cpu) {
             const float* xn = reinterpret_cast<const float*>(hxn_);
             cg_.resize(rows_cpu * I);
@@ -2849,17 +2968,23 @@ private:
             xfrac_n_++;
         }
 
-        if (rows_cpu)
-            CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(cy16_), hcy_, (size_t)rows_cpu * H * 2,
+        size_t rows_up = rows_cpu;
+        if (!xskip_idx_.empty()) {  // the lookups left out read a row of zeros behind the CPU rows
+            std::memset(hcy_ + rows_cpu * H * 2, 0, (size_t)H * 2);
+            for (int i : xskip_idx_) comb[i] = gpu_rows + (uint32_t)rows_cpu;
+            rows_up++;
+        }
+        if (rows_up)
+            CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(cy16_), hcy_, (size_t)rows_up * H * 2,
                                        cudaMemcpyHostToDevice, stream_));
         CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(comb_), htab_ + htab_comb_, (size_t)n * TK * 4,
                                    cudaMemcpyHostToDevice, stream_));
         moe_combine_hc_kernel<<<dim3(groups(H, 256), n), 256, 0, stream_>>>(
-            reinterpret_cast<float*>(x_addr), reinterpret_cast<const float*>(inj_),
+            reinterpret_cast<float*>(x_addr), reinterpret_cast<const float*>(inj_cur_),
             reinterpret_cast<const float*>(sgate_), reinterpret_cast<const float*>(sy_),
             reinterpret_cast<const float*>(ey_), reinterpret_cast<const __half*>(cy16_),
             reinterpret_cast<const uint32_t*>(comb_), reinterpret_cast<const float*>(selw_),
-            H, c_.hc, TK, gpu_rows);
+            H, c_.hc, TK, gpu_rows, inj_parts_ ? 1u : 0u);
     }
 
     void forward_chunk(const int* tokens, int n, float* logits, bool spec, bool stream = false) {
@@ -2984,8 +3109,7 @@ private:
                         attention(l, n, pos_, deferred, reinterpret_cast<const AttnDynParams*>(d_attn_params_), attn_splits);
                     else
                         deltanet(l, n, snap);
-                    hc_combine(x_, n);
-                    hc_mix(g.hc_ffn, x_, n);
+                    hc_mix(g.hc_ffn, x_, n, true);
                     moe_route_and_copy(l, n);
                 });
                 moe(l, n, x_, true);
@@ -2994,8 +3118,7 @@ private:
                 hc_mix(g.hc_attn, x_, n);
                 if (w_.layers[l].full_attn) attention(l, n, pos_, deferred);
                 else deltanet(l, n, snap);
-                hc_combine(x_, n);
-                hc_mix(g.hc_ffn, x_, n);
+                hc_mix(g.hc_ffn, x_, n, true);
                 moe(l, n, x_, false);
             }
         }
@@ -3073,8 +3196,7 @@ private:
                 mat(mtp_eh_, mcat_, mx_, n * c_.hc, 2 * H);
                 hc_mix(g.hc_attn, mx_, n);
                 attention(l, n, p0, deferred, reinterpret_cast<const AttnDynParams*>(d_attn_params_), attn_splits);
-                hc_combine(mx_, n);
-                hc_mix(g.hc_ffn, mx_, n);
+                hc_mix(g.hc_ffn, mx_, n, true);
                 moe_route_and_copy(l, n);
             });
             moe(l, n, mx_, true);
@@ -3092,8 +3214,7 @@ private:
             mat(mtp_eh_, mcat_, mx_, n * c_.hc, 2 * H);
             hc_mix(g.hc_attn, mx_, n);
             attention(l, n, p0, deferred);
-            hc_combine(mx_, n);
-            hc_mix(g.hc_ffn, mx_, n);
+            hc_mix(g.hc_ffn, mx_, n, true);
             moe(l, n, mx_, false);
         }
 
@@ -3153,6 +3274,10 @@ private:
 
     // activations
     uint64_t x_ = 0, xnorm_ = 0, gate_ = 0, lo_ = 0, inj_ = 0, xn_ = 0, mix_ = 0;
+    // the injection logits live in inj_ and inj2_ in turn (see qwen4_vk.cpp); QW_HC_FUSE=0 keeps the separate steps
+    uint64_t inj2_ = 0, inj_cur_ = 0;
+    bool inj_parts_ = false;
+    bool hc_fuse_ = !(std::getenv("QW_HC_FUSE") && std::atoi(std::getenv("QW_HC_FUSE")) == 0);
     uint64_t qkv_ = 0, z_ = 0, a_ = 0, b_ = 0, core_ = 0;
     uint64_t qg_ = 0, kb_ = 0, vb_ = 0, qo_ = 0, att_ = 0, part_ = 0;
     uint64_t sact_ = 0, sy_ = 0, sgate_ = 0, act_ = 0, ey_ = 0, cy16_ = 0;
@@ -3240,6 +3365,11 @@ private:
     struct XCopy { uint8_t* dst; int e; };
     std::vector<XCopy> xcopies_;
     uint64_t direct_ = 0, xcopied_ = 0;
+    // QW_TAIL_SKIP=N, off by default: missed experts routed only at rank N or lower are left out (see qwen4_vk.cpp)
+    int tail_skip_ = std::getenv("QW_TAIL_SKIP") ? std::atoi(std::getenv("QW_TAIL_SKIP")) : 0;
+    std::vector<uint8_t> xskip_;
+    std::vector<int> xskip_idx_;
+    uint64_t skipped_ = 0, cpu_exp_n_ = 0;    // lookups left out; experts (not lookups) computed on the CPU
 };
 
 }  // namespace

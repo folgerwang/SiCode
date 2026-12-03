@@ -9,6 +9,7 @@ layout(local_size_x = 256) in;
 layout(push_constant) uniform PC {
     uint64_t x, inj, sgate, sy, ey, cy16, row_ids, selw;
     uint dim, hc, top_k, gpu_rows;
+    uint inj_parts;  // 1: inj holds per-stream parts [t][s][j] (HC_STEP), the logit of stream j is their sum
 } pc;
 
 void main() {
@@ -33,6 +34,14 @@ void main() {
     }
     F32 x = F32(pc.x + uint64_t(t) * pc.hc * pc.dim * 4u);
     F32 inj = F32(pc.inj);
-    for (uint s = 0; s < pc.hc; s++)
-        x.v[s * pc.dim + d] += 2.0 * sigmoid(inj.v[t * pc.hc + s] / float(pc.hc)) * blk;
+    for (uint s = 0; s < pc.hc; s++) {
+        float lg;
+        if (pc.inj_parts != 0u) {
+            lg = 0.0;
+            for (uint k = 0; k < pc.hc; k++) lg += inj.v[(t * pc.hc + k) * pc.hc + s];
+        } else {
+            lg = inj.v[t * pc.hc + s];
+        }
+        x.v[s * pc.dim + d] += 2.0 * sigmoid(lg / float(pc.hc)) * blk;
+    }
 }
