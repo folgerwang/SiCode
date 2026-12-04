@@ -358,3 +358,28 @@ generation from 11 to about 24 tok/s.
 - CUDA, same prompts, before another program took the GPU: 81 / 72 / 68 / 64 / 78 tok/s without tail skip and
   87 / 74 with it on the first two. The fused step is not timed on CUDA and Strata was not rerun that day.
 - Tests: with `QW_TAIL_SKIP=0` the real model passes on cpu, vulkan and cuda; the tiny model as before.
+
+## Where a decode layer's time goes, two dead ends (2026-12-03, RTX 5090 machine, Vulkan)
+
+- One 400-token answer, usage statistics, card free: 6,576 layer steps in 4.2 s, 0.64 ms per layer. The expert
+  step (GPU chain and CPU side by side) takes 0.33 ms + 0.06 ms that the GPU chain runs on after the CPU; the
+  rest of the layer on the GPU (combine, both mixers, DeltaNet or attention, router) 0.24 ms; host about 0.03 ms.
+- With every miss removed (`QW_TAIL_SKIP=1 QW_DIRECT=0`) a layer takes 0.40 ms, so the missed experts cost about
+  0.26 ms per layer, 40% of generation: 5.3 per layer at about 50 us each.
+- A missed expert costs about 98 us on the CPU (16 threads, while copies run) and about 96 us on the copy path
+  (64 us for the 3 MB copy alone, measured with 95% of the misses copied); both run at once. The expert step with
+  no miss takes about 110 us on the GPU.
+- `QW_PROFILE=3` prints this by number of missed experts. Its earlier version waited for the GPU chain before the
+  share tuner asked whether it had finished, which drove the share to 95% (27 tok/s); fixed.
+- The tuner's steps (+0.02 when the chain is done, -0.01 when not) settle where the chain is late in two thirds of
+  the layers, by 40-60 us.
+- Tried and dropped, prefetch: the next layer's router applied to this layer's expert input (two more dispatches,
+  no measurable cost) names 28-33% of the next layer's missed experts in its first 4 uncached guesses and 43-50%
+  in 8; 55% of the experts sent on that basis were used. Copying them on the transfer queue during the GPU-only
+  part of the layer cut the CPU experts by 15% but slowed the compute queue by about 27 us per copy: 98 -> 91
+  tok/s with 4 per layer, 86 with 8. The copy engine does not run free beside compute on this driver.
+- Tried and dropped: software prefetch in the CPU expert kernel (rows 2-16 blocks ahead): CPU time unchanged or
+  worse.
+- The experts last used in the same layer one pass earlier name only 13-16% of the misses.
+- RAM on this machine is 4 x 64 GB at 6400 (Win32_PhysicalMemory), not the 192 GB the Machine section gives for
+  the 4090 machine.

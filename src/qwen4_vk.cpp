@@ -256,6 +256,11 @@ public:
             std::fprintf(stderr, "[vulkan] host: %.2fs recording a layer's commands, %.2fs in %llu submits before a wait; "
                                  "the GPU part outlasted the CPU part %llu times, %.2fs (QW_PROFILE=3)\n",
                          t_rec_, gpu_.t_submit_, (unsigned long long)gpu_.n_submit_, (unsigned long long)n_lag_, t_lag_);
+            for (int m = 0; m < 16 && prof_lag_; m++)
+                if (lag_n_[m])
+                    std::fprintf(stderr, "[vulkan] lag: %2d missed experts: %5llu layers, %.1f copied, CPU part %3.0f us, GPU part late in %2.0f%%, by %3.0f us on average\n",
+                                 m, (unsigned long long)lag_n_[m], (double)lag_x_[m] / lag_n_[m], 1e6 * lag_cpu_[m] / lag_n_[m],
+                                 100.0 * lag_late_[m] / lag_n_[m], 1e6 * lag_t_[m] / lag_n_[m]);
             std::fprintf(stderr, "[vulkan] outside the moe: %.2fs embeddings; sparse attention %.2fs GPU wait, %.2fs selection, %.2fs key update\n",
                          t_emb_, t_qwait_, t_qsel_, t_qupd_);
             // the hit rate a cache of this size would have had with this session's hottest experts in it
@@ -495,6 +500,7 @@ private:
     std::future<void> fill_job_;              // the repack; valid until the upload has been started
     std::atomic<bool> fill_repacked_{false};
     double t_tab_ = 0, t_sub_ = 0, t_tail_ = 0;
+    double lag_t_[16] = {}, lag_cpu_[16] = {}; uint64_t lag_n_[16] = {}, lag_late_[16] = {}, lag_x_[16] = {};  // by missed experts
     double t_rec_ = 0, t_lag_ = 0;            // recording between two layers' syncs; GPU part outlasting the CPU part
     uint64_t n_lag_ = 0;
     bool prof_lag_ = std::getenv("QW_PROFILE") && std::atoi(std::getenv("QW_PROFILE")) >= 3;
@@ -1817,15 +1823,20 @@ private:
         }
         t_gpu_ += std::chrono::duration<double>(tp1 - tp0).count();
         t_cpu_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp1).count();
-        if (prof_lag_) {  // QW_PROFILE=3: how long the GPU part of the layer runs on after the CPU part
+        const bool chain_done = gpu_.chain_done();  // before the profile below waits for it
+        if (prof_lag_) {  // QW_PROFILE=3: how long the GPU part of the layer runs on after the CPU part, by misses
             const auto tl0 = std::chrono::steady_clock::now();
-            if (!gpu_.chain_done()) n_lag_++;
             while (!gpu_.chain_done()) {}
-            t_lag_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
+            const double lag = std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
+            if (!chain_done) n_lag_++;
+            t_lag_ += lag;
+            const size_t m = std::min<size_t>(cpu_experts_.size() + xcopies_.size(), 15);
+            lag_n_[m]++; lag_t_[m] += lag; lag_late_[m] += !chain_done; lag_x_[m] += xcopies_.size();
+            lag_cpu_[m] += std::chrono::duration<double>(tl0 - tq2).count();
         }
         if (direct && !xmiss_.empty()) {
             if (xdirect_tune_)
-                xdirect_frac_ = std::max(0.05f, std::min(0.95f, xdirect_frac_ + (gpu_.chain_done() ? 0.02f : -0.01f)));
+                xdirect_frac_ = std::max(0.05f, std::min(0.95f, xdirect_frac_ + (chain_done ? 0.02f : -0.01f)));
             xfrac_sum_ += xdirect_frac_;
             xfrac_n_++;
         }

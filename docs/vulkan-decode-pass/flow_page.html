@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vulkan decode pass: compute shader data flow</title>
+<style>
+:root {
+  --bg: #fbfaf7; --fg: #1d1f24; --muted: #5d6470; --line: #d9d6cf; --lane: #f3f1ec;
+  --mat: #e3edfb; --mat-b: #5b86c9; --small: #ffffff; --small-b: #a9aeb8;
+  --state: #efe6fa; --state-b: #8c6bc4; --copy: #fde7e1; --copy-b: #cf6a4f;
+  --host: #fdf1d2; --host-b: #c2962b; --data: #e4f3ea; --data-b: #4e9a6c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171b; --fg: #e8e9ec; --muted: #a0a6b1; --line: #343842; --lane: #1b1e24;
+    --mat: #1c2c44; --mat-b: #6f9be0; --small: #22252c; --small-b: #5f6672;
+    --state: #2b2140; --state-b: #a888e0; --copy: #40231c; --copy-b: #e08468;
+    --host: #3a2f12; --host-b: #d9ae45; --data: #183124; --data-b: #63b384;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1280px; margin: 0 auto; padding: 28px 20px 60px; }
+h1 { font-size: 26px; line-height: 1.2; margin: 0 0 8px; letter-spacing: -0.01em; }
+h2 { font-size: 18px; margin: 34px 0 8px; }
+p { margin: 8px 0; max-width: 78ch; }
+.lead { color: var(--muted); }
+code { font: 13px ui-monospace, "Cascadia Mono", Consolas, monospace; }
+.scroll { overflow-x: auto; margin: 18px 0 6px; }
+svg { display: block; min-width: 1080px; width: 100%; height: auto; color: var(--fg); }
+figure { margin: 0; }
+figcaption { color: var(--muted); font-size: 13.5px; max-width: 90ch; }
+.lane { fill: var(--lane); stroke: var(--line); }
+.lanet { font: 600 12px system-ui, sans-serif; fill: var(--muted); }
+.band { font: 700 12.5px system-ui, sans-serif; fill: var(--fg); paint-order: stroke; stroke: var(--lane); stroke-width: 5px; }
+.e { fill: none; stroke: currentColor; stroke-width: 1.2; opacity: .75; }
+.el { font: 10.5px ui-monospace, Consolas, monospace; fill: var(--muted); paint-order: stroke; stroke: var(--lane); stroke-width: 4px; }
+.n rect { stroke-width: 1.3; }
+.n .t { font: 700 12px ui-monospace, "Cascadia Mono", Consolas, monospace; fill: var(--fg); }
+.n .d { font: 11.5px system-ui, sans-serif; fill: var(--fg); }
+.n .m { font: italic 11px system-ui, sans-serif; fill: var(--muted); }
+.n.mat rect { fill: var(--mat); stroke: var(--mat-b); }
+.n.small rect { fill: var(--small); stroke: var(--small-b); }
+.n.state rect { fill: var(--state); stroke: var(--state-b); }
+.n.copy rect { fill: var(--copy); stroke: var(--copy-b); }
+.n.host rect { fill: var(--host); stroke: var(--host-b); }
+.n.data rect { fill: var(--data); stroke: var(--data-b); }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 14px 0 0; padding: 0; list-style: none; font-size: 13px; }
+.legend span { display: inline-block; width: 14px; height: 14px; border-radius: 4px; border: 1.3px solid; vertical-align: -2px; margin-right: 6px; }
+.k-mat { background: var(--mat); border-color: var(--mat-b) !important; }
+.k-small { background: var(--small); border-color: var(--small-b) !important; }
+.k-state { background: var(--state); border-color: var(--state-b) !important; }
+.k-copy { background: var(--copy); border-color: var(--copy-b) !important; }
+.k-host { background: var(--host); border-color: var(--host-b) !important; }
+.k-data { background: var(--data); border-color: var(--data-b) !important; }
+.tw { overflow-x: auto; }
+table { border-collapse: collapse; font-size: 14px; margin: 10px 0; min-width: 560px; }
+th, td { text-align: left; padding: 6px 14px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; color: var(--muted); font-size: 12.5px; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+ul.notes { padding-left: 20px; max-width: 80ch; }
+ul.notes li { margin: 5px 0; }
+.n { cursor: help; outline: none; }
+.n:hover rect, .n:focus rect, .n.on rect { stroke-width: 2.6; }
+#tip { position: fixed; z-index: 10; width: min(420px, calc(100vw - 24px)); padding: 12px 14px; border-radius: 10px;
+  background: var(--bg); color: var(--fg); border: 1px solid var(--small-b); box-shadow: 0 8px 28px rgba(0,0,0,.28);
+  font-size: 13px; line-height: 1.45; pointer-events: none; display: none; }
+#tip h3 { margin: 0 0 2px; font: 700 13.5px ui-monospace, "Cascadia Mono", Consolas, monospace; }
+#tip .src { color: var(--muted); font-size: 12px; margin: 0 0 8px; overflow-wrap: anywhere; }
+#tip p { margin: 0 0 8px; }
+#tip dl { display: grid; grid-template-columns: max-content 1fr; gap: 3px 10px; margin: 0; }
+#tip dt { color: var(--muted); }
+#tip dd { margin: 0; overflow-wrap: anywhere; }
+#tip .more { margin-top: 8px; color: var(--muted); font-size: 12px; }
+#drawer { position: fixed; top: 0; right: 0; bottom: 0; z-index: 20; width: min(720px, 100vw); background: var(--bg); color: var(--fg);
+  border-left: 1px solid var(--small-b); box-shadow: -10px 0 32px rgba(0,0,0,.25); display: none; flex-direction: column; }
+#drawer.open { display: flex; }
+#drawer header { display: flex; align-items: flex-start; gap: 12px; padding: 16px 18px 10px; border-bottom: 1px solid var(--line); }
+#drawer h2 { margin: 0; font: 700 16px ui-monospace, "Cascadia Mono", Consolas, monospace; overflow-wrap: anywhere; flex: 1; }
+#drawer button.x { font: inherit; font-size: 20px; line-height: 1; background: none; color: var(--fg); border: 1px solid var(--line);
+  border-radius: 8px; padding: 4px 10px; cursor: pointer; }
+#drawer .body { overflow-y: auto; padding: 14px 18px 28px; font-size: 14px; }
+#drawer h3 { font-size: 12.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 20px 0 6px; }
+#drawer p { margin: 0 0 10px; max-width: none; }
+#drawer dl { display: grid; grid-template-columns: max-content 1fr; gap: 5px 12px; margin: 0; }
+#drawer dt { color: var(--muted); }
+#drawer dd { margin: 0; overflow-wrap: anywhere; }
+#drawer a { color: var(--mat-b); }
+#drawer ul { margin: 0; padding-left: 18px; }
+#drawer li { margin: 4px 0; overflow-wrap: anywhere; }
+#drawer .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
+#drawer .tabs button { font: 12px ui-monospace, Consolas, monospace; padding: 4px 9px; border-radius: 7px; border: 1px solid var(--line);
+  background: none; color: var(--fg); cursor: pointer; }
+#drawer .tabs button[aria-pressed="true"] { background: var(--mat); border-color: var(--mat-b); }
+#drawer .file { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12.5px; margin: 10px 0 4px; }
+#drawer pre { margin: 0; padding: 10px 0; overflow-x: auto; background: var(--lane); border: 1px solid var(--line); border-radius: 8px;
+  font: 12px/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace; tab-size: 4; }
+#drawer pre a.ln { display: inline-block; width: 44px; padding-right: 12px; text-align: right; color: var(--muted); text-decoration: none; user-select: none; }
+#drawer pre a.ln:hover { text-decoration: underline; }
+#drawer pre .gap { display: block; height: 7px; border-top: 1px dashed var(--line); margin-top: 6px; }
+#drawer .hint { color: var(--muted); font-size: 12.5px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Vulkan decode pass: what each compute shader does and what flows between them</h1>
+<p class="lead">Move the mouse over a box for a summary; click it (or press Enter on it) for the full details, the shader source as compiled for that pipeline, and links to the code on GitHub at commit <a href="<!--TREE-->"><code><!--COMMIT--></code></a>. Qwen3.8-Flash-Next UD-Q4_K_XL, generation path of <code>src/qwen4_vk.cpp</code>. One pass runs 48 layers over
+about 4 tokens (the confirmed token and up to 3 drafted ones). Each box is one dispatch; arrows carry the name of the
+buffer that passes the data on. Times are per dispatch for 4 tokens on the RTX 5090, from <code>QW_GPU_PROFILE=1</code> on 2026-12-03.</p>
+
+<ul class="legend">
+<li><span class="k-mat"></span>matrix over stored weights (bound by reading the weights)</li>
+<li><span class="k-small"></span>per-element step (small, bound by dispatch latency)</li>
+<li><span class="k-state"></span>reads or writes state kept between tokens</li>
+<li><span class="k-copy"></span>copy across the PCIe link</li>
+<li><span class="k-host"></span>work on the host CPU</li>
+<li><span class="k-data"></span>the residual streams</li>
+</ul>
+
+<div class="scroll">
+<figure>
+<!--SVG-->
+<figcaption>One layer of a decode pass, top to bottom, then the output head and the draft block. Steps 1 to 4 and the
+combine of the layer before form one submission that the host waits for; step 5 is submitted without a wait so the GPU
+runs cached experts while the CPU computes the missed ones.</figcaption>
+</figure>
+</div>
+
+<h2>Reading the graph</h2>
+<ul class="notes">
+<li><b>Residual streams.</b> The model keeps 4 streams of 2,560 values per token instead of one. A mixer (steps 1 and 3)
+squeezes them into a single block input <code>xn_</code>; the block's output is added back into all 4 streams with a learned
+strength per stream (the injection logits <code>inj</code>).</li>
+<li><b>Skipped arrows.</b> <code>q4_hc_mix</code> also reads <code>xnorm_</code> from <code>q4_hc_step</code>;
+<code>gated_norm_sigmoid</code> reads <code>z_</code> from <code>dn_z</code>; the combine reads <code>selw_</code> from
+<code>moe_route</code> and <code>inj</code> from step 3. They are left out to keep the drawing readable.</li>
+<li><b>Two submissions per layer.</b> Submission A = combine of the layer before + steps 1 to 4; the host waits for it
+because it needs the expert selections. Submission B = step 5 on the GPU; the host does not wait and computes its own
+experts meanwhile. The next submission A queues behind B.</li>
+<li><b>Expert weights keep their GGUF quantization in VRAM</b> (Q4_K gate and up, Q5_1 or Q8_0 down); the shaders decode
+them while multiplying. Nothing is expanded to floats in memory.</li>
+</ul>
+
+<h2>Where a layer's time goes</h2>
+<p>Measured on one 400-token answer (6,576 layer steps, 4.2 s, about 0.64 ms per layer):</p>
+<div class="tw">
+<table>
+<thead><tr><th>Part of the layer</th><th class="num">Per layer</th><th class="num">Share</th><th>What bounds it</th></tr></thead>
+<tbody>
+<tr><td>Steps 1-4 and 6 on the GPU (the host waits)</td><td class="num">0.24 ms</td><td class="num">38%</td><td>About 20 dispatches in series; the large matrices run at 700-900 GB/s of weight reads</td></tr>
+<tr><td>Step 5 with no missed expert</td><td class="num">about 0.12 ms</td><td class="num">20%</td><td>Reading ~75 MB of cached expert weights</td></tr>
+<tr><td>Step 5, extra time for missed experts</td><td class="num">about 0.26 ms</td><td class="num">40%</td><td>5.3 missed experts per layer at about 50 us each: 3 MB per expert from host RAM, by the CPU and over the link at once</td></tr>
+<tr><td>Recording commands, tables, submits</td><td class="num">about 0.03 ms</td><td class="num">about 5%</td><td>Host</td></tr>
+</tbody>
+</table>
+</div>
+<p>The percentages are rounded and the split of step 5 is derived from a separate run with every miss removed
+(0.40 ms per layer in total), so the column does not add up exactly.</p>
+</main>
+<div id="tip" role="tooltip"></div>
+<aside id="drawer" aria-label="Node details"><header><h2></h2><button class="x" type="button" aria-label="Close">&times;</button></header><div class="body"></div></aside>
+<script>
+const DET = /*DETAILS*/;
+const tip = document.getElementById('tip');
+const ROWS = [['reads', 'Reads'], ['writes', 'Writes'], ['weights', 'Weights'], ['shape', 'Dispatch'], ['time', 'Time'], ['note', 'Note']];
+let cur = null;
+function el(tag, text, cls) { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; return e; }
+function fill(id) {
+  const d = DET[id];
+  tip.replaceChildren(el('h3', d.title), el('div', d.src, 'src'), el('p', d.does));
+  const dl = document.createElement('dl');
+  for (const [k, label] of ROWS) if (d[k]) { dl.append(el('dt', label), el('dd', d[k])); }
+  tip.append(dl);
+  tip.append(el('div', 'Click the box for the shader source and links.', 'more'));
+}
+const SRC = /*SOURCES*/;
+const drawer = document.getElementById('drawer');
+const dbody = drawer.querySelector('.body');
+function link(text, url) { const a = el('a', text); a.href = url; a.target = '_blank'; a.rel = 'noopener'; return a; }
+function codeBlock(part) {
+  const wrap = document.createElement('div');
+  const head = el('div', '', 'file');
+  head.append(el('code', part.path), link('Open on GitHub', part.url));
+  const pre = document.createElement('pre');
+  let prev = 0;
+  for (const [no, text] of part.lines) {
+    if (prev && no > prev + 1) pre.append(el('span', '', 'gap'));
+    const a = link(String(no), part.url + '#L' + no); a.className = 'ln';
+    pre.append(a, document.createTextNode(text + '\n'));
+    prev = no;
+  }
+  wrap.append(head, pre);
+  return wrap;
+}
+function showSource(box, key) {
+  const v = SRC[key];
+  box.replaceChildren();
+  const d = v.defines.length ? 'compiled with -D' + v.defines.join(' -D') : 'compiled without defines';
+  box.append(el('div', d + '; branches not taken under these defines are left out (dashed lines mark the gaps).', 'hint'));
+  for (const part of v.parts) box.append(codeBlock(part));
+}
+function openDrawer(id) {
+  const d = DET[id];
+  drawer.querySelector('h2').textContent = d.title;
+  dbody.replaceChildren(el('p', d.does));
+  const dl = document.createElement('dl');
+  dl.append(el('dt', 'Where'), el('dd', d.src));
+  for (const [k, label] of ROWS) if (d[k]) dl.append(el('dt', label), el('dd', d[k]));
+  dbody.append(dl);
+  if (d.calls.length) {
+    dbody.append(el('h3', 'Called from'));
+    const ul = document.createElement('ul');
+    for (const c of d.calls) { const li = el('li', c.label + ': '); li.append(link(c.file + ':' + c.line, c.url)); ul.append(li); }
+    dbody.append(ul);
+  }
+  if (d.pipes.length) {
+    dbody.append(el('h3', d.pipes.length > 1 ? 'Pipelines (pick one to see its source)' : 'Pipeline and shader source'));
+    const tabs = el('div', '', 'tabs'), box = document.createElement('div');
+    d.pipes.forEach((p, i) => {
+      const b = el('button', p.name); b.type = 'button'; b.setAttribute('aria-pressed', i === 0 ? 'true' : 'false');
+      b.addEventListener('click', () => { for (const o of tabs.children) o.setAttribute('aria-pressed', o === b ? 'true' : 'false'); showSource(box, p.key); });
+      tabs.append(b);
+    });
+    dbody.append(tabs, box);
+    showSource(box, d.pipes[0].key);
+  } else {
+    dbody.append(el('h3', 'Shader'), el('p', d.kind === 'host' ? 'No shader: this step runs on the host CPU. The links above lead to its code.'
+      : 'No shader of its own: a buffer or a copy command. The links above lead to where it is recorded.'));
+  }
+  drawer.classList.add('open');
+  dbody.scrollTop = 0;
+  drawer.querySelector('button.x').focus();
+}
+function closeDrawer() { drawer.classList.remove('open'); }
+drawer.querySelector('button.x').addEventListener('click', closeDrawer);
+drawer.addEventListener('click', e => e.stopPropagation());
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+function place(x, y) {
+  const w = tip.offsetWidth, h = tip.offsetHeight, vw = window.innerWidth, vh = window.innerHeight;
+  let left = x + 18, top = y + 18;
+  if (left + w > vw - 8) left = x - w - 18;
+  if (left < 8) left = Math.max(8, vw - w - 8);
+  if (top + h > vh - 8) top = Math.max(8, vh - h - 8);
+  tip.style.left = left + 'px'; tip.style.top = top + 'px';
+}
+function show(g, x, y) {
+  if (cur !== g) { if (cur) cur.classList.remove('on'); cur = g; g.classList.add('on'); fill(g.dataset.id); }
+  tip.style.display = 'block';
+  place(x, y);
+}
+function hide() { if (cur) cur.classList.remove('on'); cur = null; tip.style.display = 'none'; }
+for (const g of document.querySelectorAll('g.n')) {
+  g.addEventListener('mousemove', e => show(g, e.clientX, e.clientY));
+  g.addEventListener('mouseleave', hide);
+  g.addEventListener('focus', () => { const r = g.getBoundingClientRect(); show(g, r.right - 18, r.top); });
+  g.addEventListener('blur', hide);
+  g.addEventListener('click', e => { e.stopPropagation(); hide(); openDrawer(g.dataset.id); });
+  g.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); hide(); openDrawer(g.dataset.id); } });
+}
+document.addEventListener('click', () => { hide(); closeDrawer(); });
+window.addEventListener('scroll', hide, { passive: true });
+</script>
+</body>
+</html>

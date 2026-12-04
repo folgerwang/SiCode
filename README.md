@@ -2,7 +2,9 @@
 
 ![SiCode v0.2.4 Web UI working environment](docs/sicode-webui.jpg)
 
-From-scratch C++ inference engine for Qwen MoE models (CPU AVX-512 + hand-written Vulkan compute shaders, no ML libraries).
+From-scratch C++ inference engine for Qwen MoE models (CPU AVX-512, hand-written Vulkan compute shaders and a CUDA
+backend, no ML libraries). Latest SiCode release: **0.2.4**; the engine on `main` is newer than the one in that wheel
+(see [Performance](#performance)).
 
 - **Qwen3.8-Flash-Next 128B** from Unsloth's 4-bit **UD-Q4_K_XL** GGUF (the default model and format). The GGUF is read
   in place: Q4_K / Q5_K / Q5_1 / Q8_0 / IQ4_NL blocks are decoded on the fly by the CPU kernels and the shaders.
@@ -121,6 +123,48 @@ token is kept only when it equals the token sampled from the model's own logits 
 the same as without drafting (identical with `--greedy`); the recurrent state is rolled back to a per-token snapshot
 when a draft is rejected. Once the dense part is amortized this way, the speed is bound by how fast the CPU can
 stream the non-cached experts from RAM, so a larger `--expert-cache` helps if VRAM is free.
+
+With enough free RAM (twice the experts' size plus 8 GB, about 160 GB for this model) the GPU backends keep every
+expert a second time in host memory in the layout the card reads. The hottest missed experts of a layer are then
+copied to the card inside that layer and run there, and a long prompt's experts are streamed without repacking.
+`QW_ARENA=0` turns this off.
+
+`--backend cuda` selects the CUDA backend (build with `-DQW_CUDA=ON`); it does the same work as the Vulkan one and is
+currently slower in generation.
+
+## Performance
+
+Qwen3.8-Flash-Next UD-Q4_K_XL on an RTX 5090 (32 GB) with 192 GB of RAM, Windows 11, 256K context, greedy, thinking
+off, expert cache started from saved usage statistics, about 3.4 GB of VRAM held by other programs. Generation is
+400 tokens on five coding prompts, one run each, so expect about 10% run-to-run drift.
+
+| Engine | Generation, five prompts (tok/s) | Mean |
+|---|---|---|
+| This engine, Vulkan (`main`, 2026-12-02) | 99 / 89 / 84 / 83 / 98 | 91 |
+| This engine, CUDA (`main`, 2026-12-02) | 81 / 72 / 68 / 64 / 78 | 73 |
+| This engine, Vulkan with `QW_TAIL_SKIP=7` | 128 / 113 / 100 / 99 / 124 | 113 |
+| [Strata](https://github.com/Niko1221/Strata) 0.1.59, same GGUF (2026-12-01) | 122 / 125 / 135 / 131 / 149 | 132 |
+
+| Engine (2026-12-01) | Reading a 5,679-token prompt (tok/s) | Generation after it (tok/s) |
+|---|---|---|
+| This engine, Vulkan | 1,476 | 65 |
+| This engine, CUDA | 1,376 | 55 |
+| Strata 0.1.59 | 3,873 | 100 |
+
+Notes on the comparison:
+
+- Strata ran its five prompts in one warm server session; this engine started a new process per prompt. Strata was
+  measured a day earlier than the generation figures above, with stock options (`--spec 4 --kv int8`).
+- Strata leaves out weakly routed missed experts by default (its "route tail skip"). `QW_TAIL_SKIP=7` does the same
+  here and is **off by default**: in a check of 25 contexts it changed the next token in 4 and moved the top logits
+  by 1.1 to 9.4. The default path computes every routed expert.
+- Earlier engine versions on the same machine and prompts: 65-80 tok/s on Vulkan with a cold cache (2026-12-01,
+  before missed experts were copied inside the layer).
+
+A node graph of one decode pass on the Vulkan backend (every compute shader, what it computes, the buffers between
+them, measured times, and the shader source per pipeline) is in
+[docs/vulkan-decode-pass/index.html](docs/vulkan-decode-pass/index.html); open it in a browser from a checkout.
+`python docs/vulkan-decode-pass/gen_flow.py` rebuilds it.
 
 ## Tests
 
