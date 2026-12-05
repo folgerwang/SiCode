@@ -33,6 +33,12 @@ std::vector<float> to_floats(const GTensor& t, const std::string& name, size_t n
 
 void dequant_row(GType type, const uint8_t* src, int cols, float* out);
 
+// Q6_K blocks (210 bytes: ql[128] qh[64] scales[16] d) repacked to 212 bytes the GPU can read as 32-bit words:
+// d (f16) and two bytes of padding, scales[16], ql[128], qh[64] (the C_Q6K / Codec::Q6K decoders).
+constexpr size_t Q6K_REPACKED = 212;
+void repack_q6k_row(const uint8_t* src, int cols, uint8_t* dst);
+inline size_t q6k_row_bytes(int cols) { return (size_t)(cols / 256) * Q6K_REPACKED; }
+
 // Y[n, rows] = X[n, cols] * W^T. Many jobs run as one parallel dispatch.
 struct Job {
     const GMat* m = nullptr;

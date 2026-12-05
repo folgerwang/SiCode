@@ -66,7 +66,10 @@ constexpr uint32_t FILL_MARGIN = 2; // session uses an expert needs over the cac
 // an overcommitted card is far slower than a small cache. With a real figure the cache takes all free VRAM.
 constexpr VkDeviceSize AUTO_CACHE = 6ull << 30;
 constexpr int KV_START = 16384;      // tokens the K/V caches start with
-constexpr VkDeviceSize VRAM_MARGIN = 2048ull << 20;  // left free for the driver, the display and other programs
+// Left free for the driver, the display and other programs: 2 GB. QW_VRAM_MARGIN_MB changes it (for tests: a
+// card filled to the brim can freeze the desktop, and an overcommitted one is far slower).
+static const VkDeviceSize VRAM_MARGIN =
+    (VkDeviceSize)(std::getenv("QW_VRAM_MARGIN_MB") ? std::max(0, std::atoi(std::getenv("QW_VRAM_MARGIN_MB"))) : 2048) << 20;
 constexpr float DRAFT_P_MIN = 0.5f; // stop drafting when the draft head's best token is less likely than this
 
 // Push-constant layouts (must match the shaders, std430)
@@ -96,7 +99,7 @@ struct ExpertEntry { uint64_t base; uint32_t start, count; };  // matches `Entry
 static_assert(sizeof(ExpertEntry) == 16, "ExpertEntry layout");
 
 // GPU-side dense matrix: planar Q8 (w = int8 weights, s = f32 scales) or plain f32 (w only).
-struct GM { Ptr w, s; int rows = 0, cols = 0; bool q8 = false; };
+struct GM { Ptr w, s; int rows = 0, cols = 0; bool q8 = false, q6k = false; };  // neither: f32
 struct GHc { Ptr norm; GM down, up, inject; bool has_inject = false; };
 
 struct GLayer {
@@ -159,9 +162,13 @@ void unpack_q8_row(const uint8_t* src, int cols, uint8_t* w, float* s) {
     }
 }
 
-// Bytes of one expert matrix inside a slot: native blocks, or planar weights + scales for Q8_0.
+using gq::q6k_row_bytes;
+using gq::repack_q6k_row;
+
+// Bytes of one expert matrix inside a slot: native blocks, planar weights + scales for Q8_0, repacked Q6_K.
 VkDeviceSize expert_part_bytes(const gq::GMat& m) {
     if (m.type == GType::Q8_0) return align256((VkDeviceSize)m.rows * m.cols) + align256((VkDeviceSize)m.rows * (m.cols / 32) * 4);
+    if (m.type == GType::Q6_K) return align256((VkDeviceSize)m.rows * q6k_row_bytes(m.cols));
     return align256(m.nbytes());
 }
 
@@ -557,14 +564,17 @@ private:
     uint64_t skipped_ = 0, cpu_exp_n_ = 0;    // lookups left out; experts (not lookups) computed on the CPU
 
     // ---- setup ----------------------------------------------------------------------------
-    // Q8_0 goes up planar; anything else is dequantized to f32 (only small / float tensors in practice).
+    // Q8_0 goes up planar, a Q6_K matrix with many rows (the output head) repacked; anything else is dequantized
+    // to f32 (small or float tensors in practice).
     GM up_dense(const gq::GMat& m, bool force_f32 = false) {
         GM g;
         g.rows = m.rows;
         g.cols = m.cols;
         if (m.cols % 32) throw std::runtime_error("matrix width not a multiple of 32");
         g.q8 = m.type == GType::Q8_0 && !force_f32;
-        const size_t nb = (size_t)m.cols / 32, row_bytes = g.q8 ? (size_t)m.cols : (size_t)m.cols * 4;
+        g.q6k = m.type == GType::Q6_K && !force_f32 && m.rows > WIDE_ROWS && m.rows % 64 == 0 && m.cols % 256 == 0;
+        const size_t nb = (size_t)m.cols / 32,
+                     row_bytes = g.q8 ? (size_t)m.cols : g.q6k ? q6k_row_bytes(m.cols) : (size_t)m.cols * 4;
         g.w = arena_.alloc((VkDeviceSize)m.rows * row_bytes);
         if (g.q8) g.s = arena_.alloc((VkDeviceSize)m.rows * nb * 4);
         const int batch = std::max<int>(1, (int)(((size_t)48 << 20) / row_bytes));
@@ -577,6 +587,7 @@ private:
             cpu_.parallel_for(nr, [&](int64_t b, int64_t e) {
                 for (int64_t r = b; r < e; r++) {
                     if (g.q8) unpack_q8_row(m.row(r0 + r), m.cols, &wbuf[(size_t)r * row_bytes], &sbuf[(size_t)r * nb]);
+                    else if (g.q6k) repack_q6k_row(m.row(r0 + r), m.cols, &wbuf[(size_t)r * row_bytes]);
                     else gq::dequant_row(m.type, m.row(r0 + r), m.cols, (float*)&wbuf[(size_t)r * row_bytes]);
                 }
             }, 16);
@@ -1105,6 +1116,10 @@ private:
     uint64_t slot_addr(std::pair<int, int> cs) const { return slots_[cs.first][cs.second].buf->addr + slots_[cs.first][cs.second].off; }
 
     static void write_part(const gq::GMat& m, uint8_t* d, uint32_t s_off_rel) {
+        if (m.type == GType::Q6_K) {
+            for (int r = 0; r < m.rows; r++) repack_q6k_row(m.row(r), m.cols, d + (size_t)r * q6k_row_bytes(m.cols));
+            return;
+        }
         if (m.type != GType::Q8_0) { std::memcpy(d, m.data, m.nbytes()); return; }
         float* s = (float*)(d + s_off_rel);
         for (int r = 0; r < m.rows; r++) unpack_q8_row(m.row(r), m.cols, d + (size_t)r * m.cols, s + (size_t)r * (m.cols / 32));
@@ -1124,6 +1139,7 @@ private:
             case GType::Q5_K: return "q5k";
             case GType::Q8_0: return "q8";
             case GType::Q5_1: return "q51";
+            case GType::Q6_K: return "q6k";
             default: return nullptr;
         }
     }
@@ -1266,7 +1282,7 @@ private:
                      n_slots, slot_bytes / 1073741824.0, 100.0 * n_slots / n_keys(), n_keys(), total / 1073741824.0, cpu_.size());
         if (std::getenv("QW_PROFILE")) {  // the shapes behind the per-shader times of QW_GPU_PROFILE
             auto sh = [](const char* name, const GM& m) {
-                std::fprintf(stderr, " %s %dx%d %s", name, m.rows, m.cols, m.q8 ? "q8" : "f32");
+                std::fprintf(stderr, " %s %dx%d %s", name, m.rows, m.cols, m.q8 ? "q8" : m.q6k ? "q6k" : "f32");
             };
             const GLayer& g = L_[0];
             std::fprintf(stderr, "[vulkan] hidden %d, hc %d, experts %d (top %d, inter %d, %s/%s), vocab %d; layer 0:",
@@ -1384,9 +1400,11 @@ private:
         PcMat pc{m.w.addr(), m.s.addr(), 0, 0, x, y, (uint32_t)m.rows, (uint32_t)m.cols, (uint32_t)n, (uint32_t)x_stride,
                  (uint32_t)m.rows, post, post_scale};
         if (n >= GEMM_MIN && m.rows % 64 == 0) {
-            const char* p = gpu_.coop() ? (m.q8 ? "q4_gemm_coop_q8" : "q4_gemm_coop_f32")
-                                        : (m.q8 ? "q4_gemm_q8" : "q4_gemm_f32");
+            const char* p = gpu_.coop() ? (m.q8 ? "q4_gemm_coop_q8" : m.q6k ? "q4_gemm_coop_q6k" : "q4_gemm_coop_f32")
+                                        : (m.q8 ? "q4_gemm_q8" : m.q6k ? "q4_gemm_q6k" : "q4_gemm_f32");
             gpu_.dispatch(p, pc, groups(m.rows, 64), groups(n, 64), 1, label);
+        } else if (m.q6k) {  // up_dense keeps Q6_K only for many rows
+            gpu_.dispatch("q4_matmul_q6k", pc, groups(m.rows, 8), groups(n, NT), 1, label);
         } else if (use_dp4a_ && m.q8 && n <= NT) {
             ensure_qx(x, n, m.cols, x_stride);
             PcMatDp4a pd{m.w.addr(), m.s.addr(), 0, 0, xq_.addr(), xs_.addr(), y, (uint32_t)m.rows, (uint32_t)m.cols,

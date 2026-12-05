@@ -82,9 +82,10 @@ Requires Visual Studio 2022, CMake ≥ 3.20, the Vulkan SDK and Python 3.
 
 ```
 setup.bat                  # download Qwen3.8-Flash-Next UD-Q4_K_XL (~111 GB) + its MTP draft head (4 GB) and build
+setup.bat --model qwen4-35b  # Qwen4-35B-A3B UD-Q4_K_XL (~36 GB) + its MTP draft head (2 GB)
 setup.bat --model 35b      # Qwen3.6-35B-A3B-FP8 (~35 GB)
 setup.bat --model 122b     # Qwen3.5-122B-A10B-FP8 (~119 GB)
-setup.bat --model all      # all models (flash, 35B, 122B, 27B)
+setup.bat --model all      # all models (flash, Qwen4 35B, 35B, 122B, 27B)
 setup.bat --model none     # build only
 setup.bat --cpu-only       # build without the Vulkan backend
 ```
@@ -101,8 +102,8 @@ chat-122b.bat              # 122B (FP8)
 
 `qwen.exe --model PATH` takes a directory of `*.gguf` shards (or one `.gguf` file) or an FP8 safetensors model
 directory. Any other GGUF quantization of Qwen3.8-Flash-Next works on the CPU backend as long as its tensors are
-F32 / F16 / BF16 / Q8_0 / Q4_K / Q5_K / Q6_K / Q5_1 / IQ4_NL; the Vulkan backend needs the routed experts in
-Q4_K, Q5_K, Q8_0 (gate/up) and additionally Q5_1 (down).
+F32 / F16 / BF16 / Q8_0 / Q4_K / Q5_K / Q6_K / Q5_1 / IQ4_NL; the GPU backends need the routed experts in
+Q4_K, Q5_K, Q6_K, Q8_0 (gate/up) and additionally Q5_1 (down).
 
 For the GGUF model the Vulkan backend is built for a machine with much more RAM than VRAM: the dense weights
 (~5.5 GB) and a cache of the most used experts live in VRAM, and the
@@ -131,6 +132,15 @@ copied to the card inside that layer and run there, and a long prompt's experts 
 
 `--backend cuda` selects the CUDA backend (build with `-DQW_CUDA=ON`); it does the same work as the Vulkan one and is
 currently slower in generation.
+
+**Qwen4-35B-A3B** (`setup.bat --model qwen4-35b`, or pick it in SiCode's local model list) uses the same `qwen4exp`
+GGUF architecture at a smaller size: 40 layers, 256 experts (top 8), hidden 2048. Unsloth's UD-Q4_K_XL is 36 GB,
+of which its experts are 20.8 GB, so on a 32 GB card every expert lives in VRAM and no expert runs on the CPU. Its
+files come from a newer converter: some matrices are fused (`attn_qkv_gate`, `ssm_beta_alpha`,
+`hc_*_down_inject`, split at load), the output head and many expert down matrices are Q6_K (decoded on the GPU), and
+the draft head is in `MTP/` beside the shards. The engine detects its chat format from the GGUF (the system turn opens
+with the reasoning effort, `--effort xhigh|high|low`; tool results are `tool` turns). Measured on the RTX 5090: about
+166 tok/s generating on Vulkan and 89 on CUDA (200 tokens, greedy, thinking off), ready in about 10 s.
 
 ## Performance
 

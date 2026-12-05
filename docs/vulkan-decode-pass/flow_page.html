@@ -46,6 +46,13 @@ figcaption { color: var(--muted); font-size: 13.5px; max-width: 90ch; }
 .n.copy rect { fill: var(--copy); stroke: var(--copy-b); }
 .n.host rect { fill: var(--host); stroke: var(--host-b); }
 .n.data rect { fill: var(--data); stroke: var(--data-b); }
+.n rect.wb { stroke-width: 1; }
+.n rect.wb.w3 { fill: var(--bg); stroke: var(--small-b); }
+.n.host rect.wb.w3 { fill: var(--host-b); stroke: var(--host-b); }
+.n rect.wb.w9 { fill: var(--copy-b); stroke: var(--copy-b); }
+.n .wt { font: 700 9.5px system-ui, sans-serif; fill: var(--fg); letter-spacing: .03em; }
+.n.host .wt, .n rect.wb.w9 + .wt { fill: #fff; }
+.n:hover rect.wb, .n:focus rect.wb, .n.on rect.wb { stroke-width: 1; }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 14px 0 0; padding: 0; list-style: none; font-size: 13px; }
 .legend span { display: inline-block; width: 14px; height: 14px; border-radius: 4px; border: 1.3px solid; vertical-align: -2px; margin-right: 6px; }
 .k-mat { background: var(--mat); border-color: var(--mat-b) !important; }
@@ -116,6 +123,7 @@ buffer that passes the data on. Times are per dispatch for 4 tokens on the RTX 5
 <li><span class="k-copy"></span>copy across the PCIe link</li>
 <li><span class="k-host"></span>work on the host CPU</li>
 <li><span class="k-data"></span>the residual streams</li>
+<li>The mark in the corner of each box says where it runs: <b>GPU</b>, <b>CPU</b>, or <b>CPU + GPU</b> (data crossing between host memory and the card)</li>
 </ul>
 
 <div class="scroll">
@@ -163,7 +171,7 @@ them while multiplying. Nothing is expanded to floats in memory.</li>
 <script>
 const DET = /*DETAILS*/;
 const tip = document.getElementById('tip');
-const ROWS = [['reads', 'Reads'], ['writes', 'Writes'], ['weights', 'Weights'], ['shape', 'Dispatch'], ['time', 'Time'], ['note', 'Note']];
+const ROWS = [['runs', 'Runs on'], ['reads', 'Reads'], ['writes', 'Writes'], ['weights', 'Weights'], ['shape', 'Dispatch'], ['time', 'Time'], ['note', 'Note']];
 let cur = null;
 function el(tag, text, cls) { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; return e; }
 function fill(id) {

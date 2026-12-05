@@ -1,5 +1,5 @@
 # One-shot setup: downloads model weights from Hugging Face into models/ and builds qwen.exe.
-# usage: python setup.py [--model flash|35b|122b|27b|all|none] [--no-build] [--cpu-only]
+# usage: python setup.py [--model flash|qwen4-35b|35b|122b|27b|all|none] [--no-build] [--cpu-only]
 # Weights are not stored in git; re-running skips files that are already complete.
 import argparse, os, subprocess, sys
 
@@ -9,6 +9,9 @@ MODELS = {
     # default model (chat.bat): Qwen3.8-Flash-Next 128B as Unsloth's 4-bit UD-Q4_K_XL GGUF, ~111 GB
     # plus its MTP draft head (4 GB) for speculative decoding
     "flash": ("unsloth/Qwen3.8-Flash-Next-GGUF", ["UD-Q4_K_XL/*", "mtp-*.gguf"]),
+    # Qwen4-35B-A3B as Unsloth's UD-Q4_K_XL GGUF (~36 GB) plus its Q8_0 MTP draft head (2 GB, in MTP/); all its
+    # experts fit in a 32 GB card. Selectable in SiCode, or qwen.exe --model models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL
+    "qwen4-35b": ("unsloth/Qwen4-35B-A3B-GGUF", ["UD-Q4_K_XL/*", "MTP/*"]),
     "35b": ("Qwen/Qwen3.6-35B-A3B-FP8", None),     # chat-35b.bat, ~35 GB
     "122b": ("Qwen/Qwen3.5-122B-A10B-FP8", None),  # chat-122b.bat, ~119 GB
     "27b": ("Qwen/Qwen3.8-27B-FP8", None),         # ~12 GB

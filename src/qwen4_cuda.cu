@@ -58,7 +58,7 @@ constexpr size_t CHUNK = 1ull << 30;
 constexpr size_t STAGING = 256ull << 20;
 constexpr float DRAFT_P_MIN = 0.5f;
 
-enum class Codec { Q8, F32, Q51, Q4K, Q5K };
+enum class Codec { Q8, F32, Q51, Q4K, Q5K, Q6K };
 
 struct ExpertEntry {
     uint64_t base;
@@ -172,6 +172,22 @@ __device__ __forceinline__ void decode8(uint64_t w, uint64_t s, uint32_t cols, u
         const uint32_t b = row * (cols >> 2) + u * 2u;
         a0 = W[b];
         a1 = W[b + 1u];
+    } else if constexpr (C == Codec::Q6K) {
+        // Q6_K repacked to 212 bytes (gq::repack_q6k_row): d | scales[16] | ql[128] | qh[64]; see C_Q6K in
+        // shaders/q4_codec.glsl for the bit layout
+        const uint32_t* W = reinterpret_cast<const uint32_t*>(w);
+        const uint32_t b = (row * (cols >> 8) + (u >> 5)) * 53u;
+        const uint32_t i0 = (u & 31u) * 8u, h = i0 >> 7, qt = (i0 >> 5) & 3u, l = i0 & 31u;
+        const uint32_t si = h * 8u + qt * 2u + (l >> 4);
+        const float sc = unpack_h2(W[b]).x * (float)((int32_t)(W[b + 1u + (si >> 2)] << (24u - (si & 3u) * 8u)) >> 24);
+        const uint32_t ql = b + 5u + ((h * 64u + (qt & 1u) * 32u + l) >> 2), qh = b + 37u + ((h * 32u + l) >> 2);
+        const uint32_t nsh = (qt >> 1) * 4u, hsh = qt * 2u;
+        auto q6 = [&](uint32_t lo, uint32_t hi, uint32_t k) {
+            return (float)(int)((((lo >> (8u * k + nsh)) & 15u) | (((hi >> (8u * k + hsh)) & 3u) << 4))) - 32.0f;
+        };
+        const uint32_t l0 = W[ql], l1 = W[ql + 1u], h0 = W[qh], h1 = W[qh + 1u];
+        a0 = make_float4(q6(l0, h0, 0) * sc, q6(l0, h0, 1) * sc, q6(l0, h0, 2) * sc, q6(l0, h0, 3) * sc);
+        a1 = make_float4(q6(l1, h1, 0) * sc, q6(l1, h1, 1) * sc, q6(l1, h1, 2) * sc, q6(l1, h1, 3) * sc);
     } else if constexpr (C == Codec::Q51) {
         const uint32_t* W = reinterpret_cast<const uint32_t*>(w);
         const uint32_t b = (row * (cols >> 5) + (u >> 2)) * 6u;
@@ -1341,13 +1357,14 @@ void unpack_q8_row(const uint8_t* src, int cols, uint8_t* w, float* s) {
 
 size_t expert_part_bytes(const gq::GMat& m) {
     if (m.type == GType::Q8_0) return align256((size_t)m.rows * m.cols) + align256((size_t)m.rows * (m.cols / 32) * 4);
+    if (m.type == GType::Q6_K) return align256((size_t)m.rows * gq::q6k_row_bytes(m.cols));
     return align256(m.nbytes());
 }
 
 struct CM {
     uint64_t w = 0, s = 0;
     int rows = 0, cols = 0;
-    bool q8 = false;
+    bool q8 = false, q6k = false;  // neither: f32
 };
 struct CHc {
     uint64_t norm = 0;
@@ -1686,7 +1703,9 @@ private:
         g.cols = m.cols;
         if (m.cols % 32) throw std::runtime_error("matrix width not a multiple of 32");
         g.q8 = m.type == GType::Q8_0 && !force_f32;
-        const size_t nb = (size_t)m.cols / 32, row_bytes = g.q8 ? (size_t)m.cols : (size_t)m.cols * 4;
+        g.q6k = m.type == GType::Q6_K && !force_f32 && m.rows > WIDE_ROWS && m.rows % 64 == 0 && m.cols % 256 == 0;
+        const size_t nb = (size_t)m.cols / 32,
+                     row_bytes = g.q8 ? (size_t)m.cols : g.q6k ? gq::q6k_row_bytes(m.cols) : (size_t)m.cols * 4;
         g.w = arena_.alloc((size_t)m.rows * row_bytes);
         if (g.q8) g.s = arena_.alloc((size_t)m.rows * nb * 4);
         const int batch = std::max<int>(1, (int)(((size_t)48 << 20) / row_bytes));
@@ -1699,6 +1718,7 @@ private:
             cpu_.parallel_for(nr, [&](int64_t b, int64_t e) {
                 for (int64_t r = b; r < e; r++) {
                     if (g.q8) unpack_q8_row(m.row(r0 + r), m.cols, &wbuf[(size_t)r * row_bytes], &sbuf[(size_t)r * nb]);
+                    else if (g.q6k) gq::repack_q6k_row(m.row(r0 + r), m.cols, &wbuf[(size_t)r * row_bytes]);
                     else gq::dequant_row(m.type, m.row(r0 + r), m.cols, (float*)&wbuf[(size_t)r * row_bytes]);
                 }
             }, 16);
@@ -2191,11 +2211,16 @@ private:
             case GType::Q5_K: out = Codec::Q5K; return true;
             case GType::Q8_0: out = Codec::Q8; return true;
             case GType::Q5_1: out = Codec::Q51; return true;
+            case GType::Q6_K: out = Codec::Q6K; return true;
             default: return false;
         }
     }
 
     static void write_part(const gq::GMat& m, uint8_t* d, uint32_t s_off_rel) {
+        if (m.type == GType::Q6_K) {
+            for (int r = 0; r < m.rows; r++) gq::repack_q6k_row(m.row(r), m.cols, d + (size_t)r * gq::q6k_row_bytes(m.cols));
+            return;
+        }
         if (m.type != GType::Q8_0) {
             std::memcpy(d, m.data, m.nbytes());
             return;
@@ -2463,6 +2488,9 @@ private:
             if (m.q8)
                 q4_gemm_wmma_kernel<Codec::Q8, false, false><<<grid, 256, 0, stream_>>>(
                     m.w, m.s, 0, 0, x, y, 0, 0, 0, 0, m.rows, m.cols, n, x_stride, m.rows, post, post_scale);
+            else if (m.q6k)
+                q4_gemm_wmma_kernel<Codec::Q6K, false, false><<<grid, 256, 0, stream_>>>(
+                    m.w, 0, 0, 0, x, y, 0, 0, 0, 0, m.rows, m.cols, n, x_stride, m.rows, post, post_scale);
             else
                 q4_gemm_wmma_kernel<Codec::F32, false, false><<<grid, 256, 0, stream_>>>(
                     m.w, 0, 0, 0, x, y, 0, 0, 0, 0, m.rows, m.cols, n, x_stride, m.rows, post, post_scale);
@@ -2491,6 +2519,9 @@ private:
             if (m.q8)
                 q4_matmul_kernel<Codec::Q8, false, false><<<grid, 256, 0, stream_>>>(
                     m.w, m.s, 0, 0, x, y, 0, 0, 0, 0, m.rows, m.cols, n, x_stride, m.rows, post, post_scale);
+            else if (m.q6k)
+                q4_matmul_kernel<Codec::Q6K, false, false><<<grid, 256, 0, stream_>>>(
+                    m.w, 0, 0, 0, x, y, 0, 0, 0, 0, m.rows, m.cols, n, x_stride, m.rows, post, post_scale);
             else
                 q4_matmul_kernel<Codec::F32, false, false><<<grid, 256, 0, stream_>>>(
                     m.w, 0, 0, 0, x, y, 0, 0, 0, 0, m.rows, m.cols, n, x_stride, m.rows, post, post_scale);
@@ -2544,6 +2575,7 @@ private:
             case Codec::Q5K: launch(std::integral_constant<Codec, Codec::Q5K>{}); break;
             case Codec::Q8: launch(std::integral_constant<Codec, Codec::Q8>{}); break;
             case Codec::Q51: launch(std::integral_constant<Codec, Codec::Q51>{}); break;
+            case Codec::Q6K: launch(std::integral_constant<Codec, Codec::Q6K>{}); break;
             default: throw std::runtime_error("unsupported expert codec");
         }
     }

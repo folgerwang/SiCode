@@ -383,3 +383,29 @@ generation from 11 to about 24 tok/s.
 - The experts last used in the same layer one pass earlier name only 13-16% of the misses.
 - RAM on this machine is 4 x 64 GB at 6400 (Win32_PhysicalMemory), not the 192 GB the Machine section gives for
   the 4090 machine.
+
+## Filling the card, Qwen4-35B-A3B (2026-12-04, RTX 5090 machine)
+
+- Fuller card, Vulkan, 400 tokens, usage statistics, two prompts, interleaved (`QW_VRAM_MARGIN_MB`, default 2048):
+  2 GB margin 100-102 / 81-84 tok/s (about 7,050 cached experts), 1 GB 99-103 / 84-86, 0.5 GB 103-104 / 76-84,
+  0.2 GB 90-91 / 75-76. The last gigabyte holds the coldest experts and gains nothing; at 0.2 GB the card is
+  overcommitted and about 10% slower. At 0.5 GB our cache equals Strata's (7,452) and Strata is still far ahead, so
+  cache size is not the gap. The margin stays at 2 GB.
+- Qwen4-35B-A3B (`unsloth/Qwen4-35B-A3B-GGUF`, UD-Q4_K_XL, in `models/Qwen4-35B-A3B-GGUF`) is the same `qwen4exp`
+  architecture as Flash-Next. Its converter differs: `attn_qkv_gate` = qkv rows then z rows, `ssm_beta_alpha` = beta
+  then alpha, `hc_*_down_inject` = down rows then the hc injection rows (verified against the HF BF16 weights;
+  beta/alpha rows past the first differ only by the tiled value-head order); the MTP block is the last block of the
+  main file (`nextn_predict_layers`, Q5_K) and a Q8_0 copy is in `MTP/`, which the engine prefers; output head Q6_K;
+  experts gate/up Q4_K or Q5_K, down Q5_K or Q6_K; indexer and PLE projections BF16 (uploaded as f32).
+- Q6_K on the GPU is repacked to 212-byte blocks (`gq::repack_q6k_row`; the native 210 bytes are not word aligned).
+- Its chat template differs from Flash-Next's: system turn "Reasoning effort is set to {xhigh|high|low|off}." plus
+  the tool list, the caller's system prompt as a second system turn, reply opened by `<think>` with no newline
+  (`<think></think>` when off), tool results as `<|im_start|>tool` turns. The engine picks the format from the GGUF
+  template; the pipe takes `tools`, `effort` and `tool_results`, and reports `chat_format` in its ready line.
+- Speed, card nearly free: Vulkan 166 tok/s generating (all 10,496 experts in VRAM, 20.8 GB), CUDA 89.
+- Accuracy: short case of `tests/check_gguf.py` within 0.07 on Vulkan and CUDA; the long case (915 tokens) is 0.85
+  (Vulkan) and 0.72 (CUDA) against the 0.5 bound, with the top token right. Greedy text: CUDA equals CPU for 150
+  tokens, Vulkan splits from both after about 75 tokens at a near-tie (CPU logits 30.26 vs 30.07, Vulkan the other
+  way by 0.15); Vulkan with and without drafts is identical. Prefixes of the long prompt deviate erratically
+  (0.1-2.6, at low-confidence positions), not growing with length: this model is more sensitive than Flash-Next
+  (top 8 of 256 experts against top 10 of 512); no bug found.

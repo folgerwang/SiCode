@@ -48,8 +48,13 @@ def local_models(also=()):
             try:
                 for sub in sorted(os.listdir(d)):
                     q = os.path.join(d, sub)
-                    if os.path.isdir(q) and any(f.endswith(".gguf") for f in os.listdir(q)):
-                        found.setdefault(os.path.normcase(q), {"path": q, "label": f"{name.removesuffix('-GGUF')} ({sub}, GGUF)"})
+                    if not os.path.isdir(q):
+                        continue
+                    ggufs = [f for f in os.listdir(q) if f.endswith(".gguf")]
+                    # a folder holding only a draft head (Qwen4-35B-A3B's MTP/) is not a model
+                    if ggufs and not all(f.startswith("mtp-") for f in ggufs):
+                        kind = f"4-bit, {sub}" if sub.upper().startswith(("UD-Q4", "Q4")) else f"{sub}, GGUF"
+                        found.setdefault(os.path.normcase(q), {"path": q, "label": f"{name.removesuffix('-GGUF')} ({kind})"})
                 if name.upper().endswith("-FP8") and any(f.endswith(".safetensors") for f in os.listdir(d)):
                     found.setdefault(os.path.normcase(d), {"path": d, "label": f"{name.removesuffix('-FP8')} (FP8)"})
             except OSError:
@@ -64,8 +69,6 @@ def local_models(also=()):
         out.append({"path": DEFAULT_MODEL, "label": os.path.basename(os.path.dirname(DEFAULT_MODEL)) or DEFAULT_MODEL})
     for m in out:
         m["default"] = os.path.normcase(m["path"]) == key
-        if m["default"]:
-            m["label"] = m["label"].replace("UD-Q4_K_XL, GGUF", "4-bit, UD-Q4_K_XL")
     out.sort(key=lambda m: (not m["default"], m["label"].lower()))
     return out
 
@@ -144,9 +147,31 @@ it, ask what they want instead.
 what you ran and its result, and anything unfinished. No headings for a short answer."""
 
 
+# Qwen4's chat template renders the tool list itself, in its own words, after "Reasoning effort is set to ...".
+QWEN4_TOOLS = ("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with "
+               "function signatures within <tools></tools> XML tags:\n<tools>\n{lines}\n</tools>\n\nIf you choose to call "
+               "a function, use exactly this format:\n<tool_call>\n<function={{function-name}}>\n<parameter={{parameter-name}}>"
+               "\n{{parameter-value}}\n</parameter>\n</function>\n</tool_call>")
+QWEN4_EFFORT = {"xhigh": "xhigh", "medium": "high", "low": "low"}
+
+
+def tool_lines():
+    return [json.dumps({"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                                         "parameters": t["input_schema"]}}) for t in TOOLS]
+
+
+def qwen4_request(effort, prompt, instructions=""):
+    """The first request's fields for a model with the Qwen4 chat format: the engine puts the effort and the tool
+    list into the template's own system turn and `system` into a second one."""
+    system = prompt
+    if instructions:
+        system += "\n\n# Project instructions\n\nThe repository's own notes for assistants:\n\n" + instructions
+    return {"system": system, "tools": QWEN4_TOOLS.format(lines="\n".join(tool_lines())),
+            "effort": QWEN4_EFFORT.get(effort, "high")}
+
+
 def system_prompt(effort, prompt, instructions=""):
-    lines = [json.dumps({"type": "function", "function": {"name": t["name"], "description": t["description"],
-                                                          "parameters": t["input_schema"]}}) for t in TOOLS]
+    lines = tool_lines()
     head = EFFORT[effort] + "\n\n" if EFFORT[effort] else ""
     text = head + "# Tools\n\nYou have access to the following functions:\n\n<tools>\n" + "\n".join(lines) + \
         "\n</tools>" + TOOL_FORMAT + "\n\n" + prompt
@@ -238,7 +263,9 @@ class Engine:
                     done.wait(0.15)
             threading.Thread(target=_watch, daemon=True).start()
         try:
-            self.ctx = self._read()["ctx"]
+            ready = self._read()
+            self.ctx = ready["ctx"]
+            self.chat_format = ready.get("chat_format", "qwen3.8")  # "qwen4": tools and tool results its own way
         finally:
             done.set()
         self.ctx_used = 0
@@ -265,15 +292,23 @@ class Engine:
         self._read()
         self.ctx_used = 0
 
-    def turn(self, user, system=None, max_tokens=8192, think=True, on_delta=None):
+    def turn(self, user, system=None, max_tokens=8192, think=True, on_delta=None, tool_results=None, extra=None):
         """Appends a user turn and returns the engine's reply. on_delta(text) receives the reply as it is written.
 
+        tool_results: tool outputs to send before the reply (tool turns in the Qwen4 format, <tool_response> blocks
+        otherwise); user may then be None. extra: more request fields (tools, effort).
         Ctrl+C stops the generation: the engine closes the partial reply, then KeyboardInterrupt is raised.
         """
-        req = {"user": user, "max_tokens": max_tokens, "think": think, "stream": True,  # always: the delta lines are also what lets Ctrl+C be noticed
+        req = {"max_tokens": max_tokens, "think": think, "stream": True,  # always: the delta lines are also what lets Ctrl+C be noticed
                "interrupt_file": self.stop_path}
+        if user is not None:
+            req["user"] = user
+        if tool_results:
+            req["tool_results"] = tool_results
         if system:
             req["system"] = system
+        if extra:
+            req.update(extra)
         if os.path.exists(self.stop_path):  # left by an interrupt() that came after its reply had ended
             os.remove(self.stop_path)
         self._write(req)
@@ -328,11 +363,20 @@ def run_task(engine, workspace, task, on_event=lambda kind, data: None, effort="
     if fresh:
         engine.reset()
     stats = {"steps": 0, "gen_tokens": 0, "prefill_tokens": 0, "ctx_used": 0, "gen_s": 0.0}
-    user, system = task, system_prompt(effort, prompt, instructions)
+    qwen4 = getattr(engine, "chat_format", "") == "qwen4"
+    if qwen4:
+        first = qwen4_request(effort, prompt, instructions)
+        system, extra = first.pop("system"), first
+    else:
+        system, extra = system_prompt(effort, prompt, instructions), None
+    user, tool_results = task, None
     on_delta = (lambda text: on_event("delta", text)) if stream else None
     answer = ""
     for step in range(max_steps):
-        reply = engine.turn(user, system=system if step == 0 and fresh else None, on_delta=on_delta)
+        start = step == 0 and fresh
+        reply = engine.turn(user, system=system if start else None, on_delta=on_delta, tool_results=tool_results,
+                            extra=extra if start else None)
+        user, tool_results = None, None
         stats["steps"] += 1
         stats["gen_tokens"] += reply["gen_tokens"]
         stats["prefill_tokens"] += reply["prefill_tokens"]
@@ -354,6 +398,9 @@ def run_task(engine, workspace, task, on_event=lambda kind, data: None, effort="
             # file contents must not be read as chat-template control tokens
             result = workspace.call(name, args).replace("<|im_", "<| im_")
             on_event("result", result)
-            results.append(f"<tool_response>\n{result}\n</tool_response>")
-        user = "\n".join(results)
+            results.append(result)
+        if qwen4:
+            tool_results = results
+        else:
+            user = "\n".join(f"<tool_response>\n{r}\n</tool_response>" for r in results)
     return f"[stopped after {max_steps} steps without finishing]\n{answer}", stats

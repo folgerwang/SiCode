@@ -60,6 +60,10 @@ struct Options {
     bool pipe = false;
     bool stream = false;         // pipe mode: write {"delta":...} lines while generating
     std::string interrupt_file;  // pipe mode: generation stops when this file appears
+    // Qwen4 chat format (chosen from the GGUF's own template): the system turn always opens with the reasoning
+    // effort and carries the tool list; tool results are turns of their own.
+    std::string effort = "high";  // xhigh | high | low (thinking off renders as "off")
+    std::string tools;            // the rendered "# Tools ..." block, Qwen4 format only
 };
 
 void usage() {
@@ -72,6 +76,7 @@ void usage() {
         "  -f, --prompt-file F  read the single prompt from a file\n"
         "  --system TEXT        system prompt\n"
         "  --no-think           disable thinking mode\n"
+        "  --effort E           reasoning effort xhigh|high|low (Qwen4 chat format only; default high)\n"
         "  --hide-think         don't print the reasoning, show thinking... (a dot every 2s) instead (/think toggles)\n"
         "  --keep-think         keep earlier turns' reasoning in the history\n"
         "  --drop-think         drop it (default: what the model's chat template does: keep for\n"
@@ -221,6 +226,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--system") o.system = next();
         else if (a == "--no-think") o.think = false;
+        else if (a == "--effort") o.effort = next();
         else if (a == "--keep-think") o.keep_think = true;
         else if (a == "--drop-think") o.drop_think = true;
         else if (a == "--hide-think") o.hide_think = true;
@@ -297,14 +303,19 @@ int main(int argc, char** argv) {
                 namespace fs = std::filesystem;
                 std::string mp = o.mtp_path;
                 std::error_code ec;
-                if (mp.empty())
-                    for (auto& e : fs::directory_iterator(fs::path(gguf->dir()).parent_path(), ec)) {
+                const fs::path up = fs::path(gguf->dir()).parent_path();
+                for (const fs::path& d : {up, up / "MTP"}) {  // Qwen4-35B-A3B's repository keeps it in MTP/
+                    if (!mp.empty()) break;
+                    for (auto& e : fs::directory_iterator(d, ec)) {
                         const std::string n = e.path().filename().string();
                         if (n.rfind("mtp-", 0) == 0 && e.path().extension() == ".gguf") mp = e.path().string();
                     }
+                }
                 if (!mp.empty()) {
                     mtp = std::make_unique<Gguf>(mp);
                     qw.load_mtp(*mtp, qcfg);
+                } else if (Q4Weights::has_mtp_block(*gguf, qcfg)) {  // the draft block inside the model's own file
+                    qw.load_mtp(*gguf, qcfg);
                 } else {
                     std::fprintf(stderr, "[no mtp-*.gguf draft head found: speculative decoding is off]\n");
                 }
@@ -386,6 +397,14 @@ int main(int argc, char** argv) {
 
         Sampler sampler(o);
         const int im_end = tok.token_id("<|im_end|>");
+        // Qwen4 chat template: "<think>" without a newline opens the reply, "<think></think>" when thinking is off,
+        // and the system turn starts with "Reasoning effort is set to ...".
+        bool fmt_q4 = false;
+        if (gguf)
+            if (const GValue* t = gguf->find_kv("tokenizer.chat_template"); t && t->kind == GValue::Str)
+                fmt_q4 = t->str.find("'Reasoning effort is set to ' + effort") != std::string::npos;
+        if (fmt_q4) std::fprintf(stderr, "[chat format: Qwen4]\n");
+        std::vector<std::string> tool_results;  // pipe mode: tool turns to send before the next reply
         auto is_eos = [&](int id) { return std::find(cfg.eos_ids.begin(), cfg.eos_ids.end(), id) != cfg.eos_ids.end(); };
 
         // One chat turn. The history is kept in the form the official chat template renders it: earlier
@@ -394,11 +413,27 @@ int main(int argc, char** argv) {
         // `quiet` prints nothing to stdout (the pipe mode returns the text instead).
         auto run_turn = [&](const std::string& msg, bool first, bool quiet = false) -> Turn {
             std::string head;
-            if (first && !o.system.empty()) head += "<|im_start|>system\n" + o.system + "<|im_end|>\n";
             if (!first) head += "\n";  // newline after the previous <|im_end|>
-            head += "<|im_start|>user\n" + msg + "<|im_end|>\n<|im_start|>assistant\n";
+            if (fmt_q4) {
+                if (first) {
+                    head += "<|im_start|>system\nReasoning effort is set to " + (o.think ? o.effort : std::string("off")) + ".";
+                    if (!o.tools.empty()) head += "\n\n" + o.tools;
+                    head += "<|im_end|>\n";
+                    if (!o.system.empty()) head += "<|im_start|>system\n" + o.system + "<|im_end|>\n";
+                }
+                for (const std::string& r : tool_results) head += "<|im_start|>tool\n" + r + "\n<|im_end|>\n";
+                if (tool_results.empty() || !msg.empty()) head += "<|im_start|>user\n" + msg + "<|im_end|>\n";
+            } else {
+                if (first && !o.system.empty()) head += "<|im_start|>system\n" + o.system + (o.tools.empty() ? "" : "\n\n" + o.tools) + "<|im_end|>\n";
+                std::string user = msg;
+                for (const std::string& r : tool_results) user += (user.empty() ? "" : "\n") + ("<tool_response>\n" + r + "\n</tool_response>");
+                head += "<|im_start|>user\n" + user + "<|im_end|>\n";
+            }
+            head += "<|im_start|>assistant\n";
+            tool_results.clear();
             std::vector<int> ids = tok.encode(head);
-            const std::vector<int> gen_prompt = tok.encode(o.think ? "<think>\n" : "<think>\n\n</think>\n\n");
+            const std::vector<int> gen_prompt = tok.encode(fmt_q4 ? (o.think ? "<think>" : "<think></think>")
+                                                                  : (o.think ? "<think>\n" : "<think>\n\n</think>\n\n"));
             if (be->pos() + (int)(ids.size() + gen_prompt.size()) >= be->max_ctx()) throw std::runtime_error("context full");
 
             auto ts = std::chrono::steady_clock::now();
@@ -541,8 +576,11 @@ int main(int argc, char** argv) {
             // One request per stdin line, one reply per stdout line. {"op":"reset"} clears the conversation;
             // {"user":TEXT, "system":TEXT, "max_tokens":N, "think":BOOL, "stream":BOOL, "interrupt_file":PATH}
             // appends a user turn and generates the reply (system only counts on the first turn after a reset).
+            // Optional: "tool_results":[TEXT...] (tool turns in the Qwen4 format, <tool_response> blocks of the user
+            // turn otherwise; "user" may then be left out), "tools":TEXT (the tool list, put into the system turn),
+            // "effort":"xhigh"|"high"|"low" (Qwen4 format).
             // With stream, {"delta":TEXT} lines precede the reply; generation stops early once interrupt_file exists.
-            std::printf("{\"ready\":true,\"ctx\":%d}\n", be->max_ctx());
+            std::printf("{\"ready\":true,\"ctx\":%d,\"chat_format\":\"%s\"}\n", be->max_ctx(), fmt_q4 ? "qwen4" : "qwen3.8");
             std::fflush(stdout);
             const Options base = o;
             bool first = true;
@@ -568,7 +606,15 @@ int main(int argc, char** argv) {
                         const json::Value* intr = req.find("interrupt_file");
                         o.stream = stm && stm->b;
                         o.interrupt_file = intr ? intr->as_str() : "";
-                        const Turn t = run_turn(req["user"].as_str(), first, true);
+                        const json::Value* eff = req.find("effort");
+                        const json::Value* tls = req.find("tools");
+                        o.effort = eff ? eff->as_str() : base.effort;
+                        o.tools = tls ? tls->as_str() : base.tools;
+                        tool_results.clear();
+                        if (const json::Value* tr = req.find("tool_results"))
+                            for (const json::Value& v : tr->arr) tool_results.push_back(v.as_str());
+                        const json::Value* usr = req.find("user");
+                        const Turn t = run_turn(usr ? usr->as_str() : std::string(), first, true);
                         first = false;
                         char num[512];
                         Backend::CacheStats cs;  // all zero for a backend without an expert cache

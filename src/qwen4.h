@@ -1,4 +1,6 @@
-// Qwen3.8-Flash-Next ("qwen4exp" GGUF architecture): config and weight views into the mmapped GGUF.
+// Qwen3.8-Flash-Next and Qwen4-35B-A3B ("qwen4exp" GGUF architecture): config and weight views into the mmapped
+// GGUF. Newer conversions (Qwen4-35B-A3B) fuse some matrices (attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject)
+// and carry the MTP block as the last block of the file; the loader splits them into the same views.
 //
 // Differences from the Qwen3.5/3.6 MoE models (model.h):
 //  - hyper-connections: `hc` parallel residual streams, mixed down to one block input by a low-rank gate
@@ -9,6 +11,7 @@
 //  - weights are ggml-quantized (Q4_K / Q5_K / Q5_1 / Q8_0 / IQ4_NL ...) instead of FP8
 #pragma once
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -86,8 +89,11 @@ struct Q4Weights {
     gq::GMat mtp_eh;                          // [hidden, 2 * hidden]: (normed embedding | normed stream) -> stream
     std::vector<float> mtp_enorm, mtp_hnorm;  // [hidden], [hc * hidden]
     Q4Hc mtp_head;                            // output mixer of the draft block (no injection)
+    std::deque<std::vector<float>> owned;     // tensors converted at load (quantized injection weights -> f32)
     void load(const Gguf& g, const Q4Config& cfg);
+    // The draft block from an mtp-*.gguf, or from the model's own file when it carries one (has_mtp_block).
     void load_mtp(const Gguf& g, const Q4Config& cfg);
+    static bool has_mtp_block(const Gguf& g, const Q4Config& cfg);
 };
 
 // PLE embedding of position p: the rows of the n-gram table picked by hashing toks[p] with its predecessors

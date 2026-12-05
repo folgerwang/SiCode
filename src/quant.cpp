@@ -288,6 +288,16 @@ void run_block(const Job& j, int r0, std::vector<float>& buf) {
 
 }  // namespace
 
+void repack_q6k_row(const uint8_t* src, int cols, uint8_t* dst) {
+    for (int j = 0; j < cols; j += 256, src += 210, dst += Q6K_REPACKED) {
+        std::memcpy(dst, src + 208, 2);
+        dst[2] = dst[3] = 0;
+        std::memcpy(dst + 4, src + 192, 16);
+        std::memcpy(dst + 20, src, 128);
+        std::memcpy(dst + 148, src + 128, 64);
+    }
+}
+
 void dequant_row(GType type, const uint8_t* src, int cols, float* out) {
     switch (type) {
         case GType::F32: std::memcpy(out, src, (size_t)cols * 4); break;

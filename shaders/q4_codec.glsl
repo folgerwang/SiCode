@@ -3,6 +3,7 @@
 //   C_Q4K  native Q4_K super-blocks (144 bytes / 256 weights)
 //   C_Q5K  native Q5_K super-blocks (176 bytes / 256 weights)
 //   C_Q51  native Q5_1 blocks (24 bytes / 32 weights)
+//   C_Q6K  Q6_K repacked to 212 bytes / 256 weights (the native 210-byte blocks are not 4-byte aligned)
 //   C_F32  plain floats
 // decode8(w, s, cols, row, u, a0, a1) returns weights [8u, 8u + 8) of `row`.
 
@@ -31,6 +32,20 @@ void decode8(uint64_t w, uint64_t s, uint cols, uint row, uint u, out vec4 a0, o
     const uint b = row * (cols >> 2) + u * 2u;
     a0 = W.v[b];
     a1 = W.v[b + 1u];
+#elif defined(C_Q6K)
+    // Q6_K repacked to 4-byte alignment (212 bytes / 256 weights, see repack_q6k): d (f16) + pad | 16 int8 scales |
+    // 128 bytes of low nibbles | 64 bytes of high 2-bit pairs. Weight i of a half h = i / 128, r = i % 128, quarter
+    // q = r / 32, l = r % 32: low nibble of ql[64h + 32(q & 1) + l] (high nibble when q >= 2), bits 2q of
+    // qh[32h + l], scale sc[8h + 2q + l / 16], value (q6 - 32) * d * sc.
+    U32 W = U32(w);
+    const uint b = (row * (cols >> 8) + (u >> 5)) * 53u;
+    const uint i0 = (u & 31u) * 8u, h = i0 >> 7, qt = (i0 >> 5) & 3u, l = i0 & 31u;
+    const uint si = h * 8u + qt * 2u + (l >> 4);
+    const float sc = unpackHalf2x16(W.v[b]).x * float(int(W.v[b + 1u + (si >> 2)] << (24u - (si & 3u) * 8u)) >> 24);
+    const uint ql = b + 5u + ((h * 64u + (qt & 1u) * 32u + l) >> 2), qh = b + 37u + ((h * 32u + l) >> 2);
+    const uvec4 nsh = uvec4(0u, 8u, 16u, 24u) + (qt >> 1) * 4u, hsh = uvec4(0u, 8u, 16u, 24u) + qt * 2u;
+    a0 = (vec4(((uvec4(W.v[ql]) >> nsh) & 15u) | (((uvec4(W.v[qh]) >> hsh) & 3u) << 4)) - 32.0) * sc;
+    a1 = (vec4(((uvec4(W.v[ql + 1u]) >> nsh) & 15u) | (((uvec4(W.v[qh + 1u]) >> hsh) & 3u) << 4)) - 32.0) * sc;
 #elif defined(C_Q51)
     // block: d, m (f16) | qh (u32) | 16 bytes of nibbles; weights 0..15 are the low nibbles, 16..31 the high ones
     U32 W = U32(w);

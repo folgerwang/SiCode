@@ -55,7 +55,7 @@ rows = [
         N('rt', 2, 'moe_route', ['softmax over 512 logits, top', '10 experts per token and their', 'renormalised weights selw_'], '8.4 us', 'small'),
         N('ro', 3, 'router', ['512 x 2560 float matrix:', 'one logit per expert'], '9 us · 5 MB', 'mat'),
     ]),
-    ('5 · Experts: GPU and CPU work at the same time', [
+    ('5 · Experts: GPU (cached and copied experts) and CPU (the other missed experts) work at the same time', [
         N('cg', 'H', 'CPU experts: gate, up', ['16 threads, fused AVX-512 dots', 'on Q4_K rows straight from the', 'mapped GGUF, then silu(g) * u'], '~98 us per missed expert, both halves', 'host'),
         N('ar', 0, 'arena -> VRAM copies', ['missed experts picked for the', 'card: 3 MB each from host RAM', 'into a cache slot or scratch'], '64 us each; their kernels run after', 'copy'),
         N('sg', 1, 'shared_gate · shared SwiGLU', ['the always-on shared expert:', 'its scalar gate and', 'silu(gate x) * (up x)'], '5 + 9.8 us', 'mat'),
@@ -125,6 +125,24 @@ for ri, (band, nodes) in enumerate(rows):
 H = y + 4
 
 
+# Where a node runs: (badge, sentence for the details)
+BOTH = {
+    'x0': 'The CPU fills the upload buffer; a copy command on the GPU moves it into VRAM.',
+    'cp': 'A copy command on the GPU writes into host-visible memory; the CPU then waits for the submission and reads it.',
+    'ar': 'The data is in host RAM (the arena); the GPU pulls it over PCIe with a copy command. No CPU thread touches the bytes.',
+    'up': 'The CPU wrote the rows into a host-visible buffer; a copy command on the GPU moves them into VRAM.',
+    'lc': 'A copy command on the GPU writes the logits into host-visible memory; the CPU waits and reads them.',
+}
+
+
+def where(n):
+    if n['id'] in BOTH:
+        return 'CPU + GPU', BOTH[n['id']]
+    if n['kind'] == 'host':
+        return 'CPU', 'Host CPU only' + (' (16 worker threads).' if n['id'] in ('cg', 'cd') else ' (the trunk thread).')
+    return 'GPU', 'GPU only: recorded by the host, executed on the compute queue.'
+
+
 def esc(s):
     return html.escape(s, quote=True)
 
@@ -172,6 +190,10 @@ for band, nodes in rows:
         x, yy, w, h = n['box']
         svg.append('<g class="n %s" data-id="%s" tabindex="0"><rect x="%d" y="%d" width="%d" height="%d" rx="7"/>' % (n['kind'], n['id'], x, yy, w, h))
         svg.append('<text class="t" x="%d" y="%d">%s</text>' % (x + 10, yy + 19, esc(n['title'])))
+        wh = where(n)
+        bw = {'GPU': 34, 'CPU': 34, 'CPU + GPU': 70}[wh[0]]
+        svg.append('<rect class="wb w%d" x="%d" y="%d" width="%d" height="16" rx="8"/>' % (len(wh[0]), x + w - bw - 7, yy - 8, bw))
+        svg.append('<text class="wt" x="%.0f" y="%d" text-anchor="middle">%s</text>' % (x + w - bw / 2 - 7, yy + 4, wh[0]))
         ty = yy + 19
         for ln in n['lines']:
             ty += LH
@@ -197,7 +219,7 @@ from flow_details import DETAILS
 ids = [n['id'] for _, ns in rows for n in ns]
 assert set(ids) == set(DETAILS), set(ids) ^ set(DETAILS)
 import flow_sources
-det = {n['id']: dict(DETAILS[n['id']], title=n['title'], kind=n['kind'], **flow_sources.node_sources(n['id'])) for _, ns in rows for n in ns}
+det = {n['id']: dict(DETAILS[n['id']], title=n['title'], kind=n['kind'], runs=where(n)[0] + ' - ' + where(n)[1], **flow_sources.node_sources(n['id'])) for _, ns in rows for n in ns}
 page = page.replace('/*SOURCES*/', json.dumps(flow_sources.SRC).replace('</', '<\\/'))
 page = page.replace('<!--COMMIT-->', flow_sources.COMMIT[:7]).replace('<!--TREE-->', flow_sources.GH.replace('/blob/', '/tree/'))
 page = page.replace('/*DETAILS*/', json.dumps(det).replace('</', '<\\/'))

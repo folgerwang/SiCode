@@ -12,6 +12,10 @@ Q4Config Q4Config::load(const Gguf& g) {
     Q4Config c;
     c.hidden = u("embedding_length");
     c.n_layers = u("block_count");
+    // A newer conversion appends the MTP block(s) to the trunk's blocks (nextn_predict_layers, blk.N.nextn.*).
+    if (const GValue* nn = g.find_kv(p + "nextn_predict_layers"); nn && nn->u64 > 0 && nn->u64 < (uint64_t)c.n_layers &&
+        g.find("blk." + std::to_string(c.n_layers - 1) + ".nextn.eh_proj.weight"))
+        c.n_layers -= (int)nn->u64;
     c.vocab = (int)g.kv("tokenizer.ggml.tokens").strs.size();
     c.rms_eps = (float)g.kv_num(p + "attention.layer_norm_rms_epsilon", 1e-6);
     c.n_heads = u("attention.head_count");
@@ -86,17 +90,42 @@ Q4Config Q4Config::load(const Gguf& g) {
 
 namespace {
 
+// Rows [r0, r0 + n) of a matrix (any type: rows are whole blocks).
+gq::GMat rows_of(gq::GMat m, int r0, int n) {
+    m.data += (size_t)r0 * m.row_bytes;
+    m.rows = n;
+    return m;
+}
+
 struct Loader {
     const Gguf& g;
     const Q4Config& c;
+    std::deque<std::vector<float>>* own;
     gq::GMat mat(const std::string& n, int rows, int cols, int count = 1) const { return gq::make_mat(g.get(n), n, rows, cols, count); }
     std::vector<float> vec(const std::string& n, size_t len) const { return gq::to_floats(g.get(n), n, len); }
+    // A small quantized matrix as f32 (the injection weights: the fused decode step reads them as floats).
+    gq::GMat to_f32(const gq::GMat& m) const {
+        if (m.type == GType::F32) return m;
+        std::vector<float>& v = own->emplace_back((size_t)m.rows * m.cols);
+        for (int r = 0; r < m.rows; r++) gq::dequant_row(m.type, m.row(r), m.cols, v.data() + (size_t)r * m.cols);
+        gq::GMat f = m;
+        f.type = GType::F32;
+        f.data = (const uint8_t*)v.data();
+        f.row_bytes = (size_t)m.cols * 4;
+        return f;
+    }
     Q4Hc hc(const std::string& pre, bool inject) const {
         Q4Hc h;
         h.norm = vec(pre + "norm.weight", c.hc_dim());
-        h.down = mat(pre + "down.weight", c.hc_rank, c.hc_dim());
+        if (inject && g.find(pre + "down_inject.weight")) {  // fused: the down rows, then the hc injection rows
+            const gq::GMat f = mat(pre + "down_inject.weight", c.hc_rank + c.hc, c.hc_dim());
+            h.down = rows_of(f, 0, c.hc_rank);
+            h.inject = to_f32(rows_of(f, c.hc_rank, c.hc));
+        } else {
+            h.down = mat(pre + "down.weight", c.hc_rank, c.hc_dim());
+            if (inject) h.inject = mat(pre + "inject.weight", c.hc, c.hc_dim());
+        }
         h.up = mat(pre + "up.weight", c.hc_dim(), c.hc_rank);
-        if (inject) h.inject = mat(pre + "inject.weight", c.hc, c.hc_dim());
         return h;
     }
     Q4Layer layer(int l, bool full_attn, int compress, bool ple) const {
@@ -123,10 +152,22 @@ struct Loader {
             }
         } else {
             const int VD = c.lin_value_dim(), NV = c.lin_v_heads;
-            L.qkv = mat(b + "attn_qkv.weight", c.conv_dim(), H);
-            L.z = mat(b + "attn_gate.weight", VD, H);
-            L.alpha = mat(b + "ssm_alpha.weight", NV, H);
-            L.beta = mat(b + "ssm_beta.weight", NV, H);
+            if (g.find(b + "attn_qkv_gate.weight")) {  // fused: qkv rows, then the gate (z) rows
+                const gq::GMat f = mat(b + "attn_qkv_gate.weight", c.conv_dim() + VD, H);
+                L.qkv = rows_of(f, 0, c.conv_dim());
+                L.z = rows_of(f, c.conv_dim(), VD);
+            } else {
+                L.qkv = mat(b + "attn_qkv.weight", c.conv_dim(), H);
+                L.z = mat(b + "attn_gate.weight", VD, H);
+            }
+            if (g.find(b + "ssm_beta_alpha.weight")) {  // fused: beta rows, then alpha rows
+                const gq::GMat f = mat(b + "ssm_beta_alpha.weight", 2 * NV, H);
+                L.beta = rows_of(f, 0, NV);
+                L.alpha = rows_of(f, NV, NV);
+            } else {
+                L.alpha = mat(b + "ssm_alpha.weight", NV, H);
+                L.beta = mat(b + "ssm_beta.weight", NV, H);
+            }
             L.out = mat(b + "ssm_out.weight", H, VD);
             L.conv1d = vec(b + "ssm_conv1d.weight", (size_t)c.conv_dim() * c.conv_kernel);
             L.dt_bias = vec(b + "ssm_dt.bias", NV);
@@ -157,7 +198,7 @@ struct Loader {
 }  // namespace
 
 void Q4Weights::load(const Gguf& g, const Q4Config& c) {
-    const Loader ld{g, c};
+    const Loader ld{g, c, &owned};
     const int H = c.hidden;
     embed = ld.mat("token_embd.weight", c.vocab, H);
     output = g.find("output.weight") ? ld.mat("output.weight", c.vocab, H) : embed;
@@ -184,12 +225,16 @@ void Q4Weights::load(const Gguf& g, const Q4Config& c) {
     }
 }
 
+bool Q4Weights::has_mtp_block(const Gguf& g, const Q4Config& c) {
+    return g.find("blk." + std::to_string(c.n_layers) + ".nextn.eh_proj.weight") != nullptr;
+}
+
 void Q4Weights::load_mtp(const Gguf& g, const Q4Config& c) {
     const std::string arch = g.kv_str("general.architecture");
     if (arch != "qwen4exp" || (int)g.kv_u64(arch + ".embedding_length") != c.hidden ||
-        (int)g.kv_u64(arch + ".expert_count") != c.n_experts)
+        (int)g.kv_u64(arch + ".expert_count") != c.n_experts || !has_mtp_block(g, c))
         throw std::runtime_error("the MTP draft head does not belong to this model");
-    const Loader ld{g, c};
+    const Loader ld{g, c, &owned};
     const int l = c.n_layers, H = c.hidden, HC = c.hc_dim();
     int compress = 0;  // the MTP block is one more QSA layer with the trunk's block size
     for (int v : c.compress) compress = std::max(compress, v);
