@@ -111,6 +111,19 @@ CPU computes every other expert straight from the memory-mapped GGUF (72 GB of e
 more). Each layer does one GPU round trip, so other programs using the GPU slow it down noticeably. `--threads N`
 sets the CPU threads for the experts (default: one per core).
 
+For long prompts the Vulkan backend can score and select compressed attention blocks on the GPU. Attention reads
+the selected blocks directly. This path requires compatible head dimensions, cooperative matrices, enough scratch
+space and at least 2,048 tokens in a chunk. Set `QW_SPARSE_PROMPT=0` to compare with CPU block selection.
+DeltaNet reuses packed activations across its input projections. The desktop RTX 4090 also uses direct tile loads
+for large batches. Run `python tests/check_sparse_prompt.py` after building to compare the sparse paths on a
+generated GGUF, including a multi-chunk prompt followed by decode.
+
+For greedy generation, `QW_GPU_SELECT=1` reduces logits to the winning token on the GPU. Set
+`QW_SUFFIX_DRAFT=1` to propose continuations from repeated text and verify them with the trunk.
+`QW_CLASS_PROFILE=1` divides the expert cache among weight formats using recorded expert frequencies.
+The RTX 4090 can also serve CPU experts from the GPU's host arena when it holds their native GGUF layout.
+Use `QW_SHARED_ARENA=0` to read all CPU expert weights from the mapped GGUF.
+
 The expert cache takes the VRAM that is free on the card when the engine starts, less a 2 GB margin (on NVIDIA under
 Windows, where the driver reports what all programs use; elsewhere 6 GB). `--expert-cache MB` caps it, 0 = none. It
 never takes more than is free: an overcommitted card is much slower. Closing other programs that hold VRAM is the

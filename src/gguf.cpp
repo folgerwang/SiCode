@@ -9,6 +9,7 @@ const char* gtype_name(GType t) {
     switch (t) {
         case GType::F32: return "F32";
         case GType::F16: return "F16";
+        case GType::Q5_0: return "Q5_0";
         case GType::Q5_1: return "Q5_1";
         case GType::Q8_0: return "Q8_0";
         case GType::Q4_K: return "Q4_K";
@@ -23,7 +24,7 @@ const char* gtype_name(GType t) {
 int gtype_block(GType t) {
     switch (t) {
         case GType::F32: case GType::F16: case GType::BF16: return 1;
-        case GType::Q5_1: case GType::Q8_0: case GType::IQ4_NL: return 32;
+        case GType::Q5_0: case GType::Q5_1: case GType::Q8_0: case GType::IQ4_NL: return 32;
         case GType::Q4_K: case GType::Q5_K: case GType::Q6_K: return 256;
         default: return 0;
     }
@@ -33,6 +34,7 @@ int gtype_block_bytes(GType t) {
     switch (t) {
         case GType::F32: return 4;
         case GType::F16: case GType::BF16: return 2;
+        case GType::Q5_0: return 22;
         case GType::Q5_1: return 24;    // d, m (f16), qh[4], qs[16]
         case GType::Q8_0: return 34;    // d (f16), qs[32]
         case GType::IQ4_NL: return 18;  // d (f16), qs[16]
@@ -139,7 +141,8 @@ Gguf::Gguf(const std::string& path) {
     std::vector<std::string> files;
     if (fs::is_directory(path)) {
         for (auto& e : fs::directory_iterator(dir))
-            if (e.path().extension() == ".gguf") files.push_back(e.path().string());
+            if (e.path().extension() == ".gguf" && e.path().filename().string().rfind("mmproj-", 0) != 0)
+                files.push_back(e.path().string());
     } else {
         // one shard given: "<base>-00001-of-00004.gguf" pulls in every "<base>-*-of-00004.gguf"
         const std::string name = fs::path(path).filename().string();

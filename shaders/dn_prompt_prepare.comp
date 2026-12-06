@@ -1,0 +1,35 @@
+// All prompt tokens can run the four-tap convolution independently. The
+// recurrence reads the resulting heads in token order, so store them head-major.
+#version 460
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t raw, weights, history, prepared, a, b, neg_a, bias;
+    uint tokens, key_heads, value_heads;
+} pc;
+shared float sums[4];
+void main() {
+    uint t = gl_WorkGroupID.x, head = gl_WorkGroupID.y, i = gl_LocalInvocationID.x;
+    uint ch = head * 128u + i, channels = (2u * pc.key_heads + pc.value_heads) * 128u;
+    vec4 w = F4(pc.weights).v[ch];
+    float acc = w.w * F32(pc.raw).v[t * channels + ch];
+    [[unroll]] for (uint k = 0; k < 3u; ++k) {
+        uint p = t + k;
+        float x = p < 3u ? F32(pc.history).v[p * channels + ch] : F32(pc.raw).v[(p - 3u) * channels + ch];
+        acc += w[k] * x;
+    }
+    float v = silu(acc);
+    if (head < 2u * pc.key_heads) {
+        float sum = subgroupAdd(v * v);
+        if (subgroupElect()) sums[gl_SubgroupID] = sum;
+        barrier();
+        float norm = inversesqrt(sums[0] + sums[1] + sums[2] + sums[3] + 1e-6);
+        v *= norm;
+        if (head < pc.key_heads) v *= inversesqrt(128.0);
+    } else if (i == 0u) {
+        uint h = head - 2u * pc.key_heads, at = t * pc.value_heads + h;
+        F32(pc.a).v[at] = exp(F32(pc.neg_a).v[h] * softplus(F32(pc.a).v[at] + F32(pc.bias).v[h]));
+        F32(pc.b).v[at] = sigmoid(F32(pc.b).v[at]);
+    }
+    F32(pc.prepared).v[(head * pc.tokens + t) * 128u + i] = v;
+}

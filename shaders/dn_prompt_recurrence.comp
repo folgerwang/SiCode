@@ -1,0 +1,61 @@
+// A subgroup advances 32 neighboring value columns. All lanes read the
+// same query/key elements and keep independent columns of the state in registers.
+#version 460
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t prepared, a, b, state, output_;
+    uint tokens, key_heads, value_heads;
+} pc;
+const uint tile = 16u;
+shared vec4 keys[tile * 32u], queries[tile * 32u];
+shared float values[tile * 32u], decays[tile], betas[tile];
+shared float projected[4][32], outputs[4][32];
+void main() {
+    uint h = gl_WorkGroupID.x, kh = h % pc.key_heads, tid = gl_LocalInvocationID.x;
+    uint group = gl_SubgroupID, col = gl_SubgroupInvocationID, c = gl_WorkGroupID.y * 32u + col;
+    uint state0 = (h * 128u + group * 32u) * 128u + c;
+    vec4 s[8];
+    [[unroll]] for (uint i = 0; i < 32u; ++i) s[i / 4u][i % 4u] = F32(pc.state).v[state0 + i * 128u];
+    uint q0 = kh * pc.tokens * 32u, k0 = q0 + pc.key_heads * pc.tokens * 32u;
+    uint v0 = (2u * pc.key_heads + h) * pc.tokens * 128u;
+    for (uint t0 = 0u; t0 < pc.tokens; t0 += tile) {
+        uint count = min(tile, pc.tokens - t0);
+        for (uint i = tid; i < count * 32u; i += 128u) {
+            keys[i] = F4(pc.prepared).v[k0 + t0 * 32u + i];
+            queries[i] = F4(pc.prepared).v[q0 + t0 * 32u + i];
+            values[i] = F32(pc.prepared).v[v0 + (t0 + i / 32u) * 128u + gl_WorkGroupID.y * 32u + i % 32u];
+        }
+        if (tid < count) {
+            uint at = (t0 + tid) * pc.value_heads + h;
+            decays[tid] = F32(pc.a).v[at];
+            betas[tid] = F32(pc.b).v[at];
+        }
+        barrier();
+        for (uint t = 0; t < count; ++t) {
+            vec4 k[8];
+            vec4 projection = vec4(0.0), outputDot = vec4(0.0);
+            [[unroll]] for (uint i = 0; i < 8u; ++i) {
+                k[i] = keys[t * 32u + group * 8u + i];
+                projection = fma(s[i], k[i], projection);
+            }
+            projected[group][col] = dot(projection, vec4(1.0));
+            barrier();
+            float decay = decays[t];
+            float kv = projected[0][col] + projected[1][col] + projected[2][col] + projected[3][col];
+            float d = (values[t * 32u + col] - decay * kv) * betas[t];
+            [[unroll]] for (uint i = 0; i < 8u; ++i) {
+                s[i] = fma(vec4(decay), s[i], k[i] * d);
+                outputDot = fma(s[i], queries[t * 32u + group * 8u + i], outputDot);
+            }
+            outputs[group][col] = dot(outputDot, vec4(1.0));
+            barrier();
+            if (group == 0u) {
+                F32(pc.output_).v[((t0 + t) * pc.value_heads + h) * 128u + c] =
+                    outputs[0][col] + outputs[1][col] + outputs[2][col] + outputs[3][col];
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0; i < 32u; ++i) F32(pc.state).v[state0 + i * 128u] = s[i / 4u][i % 4u];
+}

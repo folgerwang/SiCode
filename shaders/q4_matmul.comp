@@ -12,7 +12,11 @@
 #include "q4_codec.glsl"
 
 layout(local_size_x = 256) in;
+#ifdef DECODE_ROWS
+#define NT DECODE_ROWS
+#else
 #define NT 8
+#endif
 
 #ifdef EXPERT
 // Grouped expert rows: entry = {expert base address, first row, count <= NT}. Rows index `toks` (token
@@ -43,6 +47,13 @@ shared float red1[NT][8];
 void main() {
     const uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     const uint row = gl_WorkGroupID.x;
+#ifdef ALPHA_BETA
+    // The two small fp32 projections have identical shapes and input.
+    uint64_t weights = gl_WorkGroupID.z == 0u ? pc.w1 : pc.w2;
+    uint64_t output_addr = gl_WorkGroupID.z == 0u ? pc.y : pc.s2;
+#else
+    uint64_t weights = pc.w1, output_addr = pc.y;
+#endif
     if (row >= pc.rows) return;
     const uint chunks = pc.cols / 16u;
     const uint t0 = gl_WorkGroupID.y * NT;
@@ -53,7 +64,7 @@ void main() {
 
     for (uint c = tid; c < chunks; c += 256u) {
         vec4 a0, a1, a2, a3;
-        decode(pc.w1, pc.s1, row, c, a0, a1, a2, a3);
+        decode(weights, pc.s1, row, c, a0, a1, a2, a3);
         [[unroll]] for (uint t = 0; t < NT; t++) {
             if (t >= nt) break;
             F4 xs = F4(pc.x + uint64_t(t0 + t) * pc.x_stride * 4u);
@@ -71,7 +82,7 @@ void main() {
         float tot = 0.0;
         [[unroll]] for (uint i = 0; i < 8u; i++) tot += red1[lane][i];
         if (pc.post == 1u) tot = silu(tot * pc.post_scale);
-        F32(pc.y + uint64_t(t0 + lane) * pc.y_stride * 4u).v[row] = tot;
+        F32(output_addr + uint64_t(t0 + lane) * pc.y_stride * 4u).v[row] = tot;
     }
 }
 #else
@@ -90,7 +101,11 @@ void main() {
         xrow[t] = t < nt ? (pc.x_mode == 0u ? U32(pc.toks).v[en.start + t] : en.start + t) : 0u;
 #else
     const uint t0 = gl_WorkGroupID.y * NT;
+#ifdef DECODE_ROWS
+    const uint nt = DECODE_ROWS;
+#else
     const uint nt = min(NT, pc.n - t0);
+#endif
     const uint64_t w1 = pc.w1, s1 = pc.s1, w2 = pc.w2, s2 = pc.s2;
     uint xrow[NT];
     for (uint t = 0; t < NT; t++) xrow[t] = t0 + t;
@@ -99,9 +114,21 @@ void main() {
     float acc1[NT], acc2[NT];
     for (uint t = 0; t < NT; t++) { acc1[t] = 0.0; acc2[t] = 0.0; }
 
+#ifdef DECODE_ROWS
+    // The 2560-column decode projection assigns five 16-weight loads to each lane.
+    [[unroll]] for (uint c = lane; c < 160u; c += 32u) {
+#else
     for (uint c = lane; c < chunks; c += 32u) {
+#endif
         vec4 a0, a1, a2, a3;
+#ifdef DECODE_ROWS
+        const uvec4 q = U4(w1).v[row * 160u + c];
+        const float scale = F32(s1).v[row * 80u + c / 2u];
+        a0 = i8x4(q.x) * scale; a1 = i8x4(q.y) * scale;
+        a2 = i8x4(q.z) * scale; a3 = i8x4(q.w) * scale;
+#else
         decode(w1, s1, row, c, a0, a1, a2, a3);
+#endif
 #ifdef SWIGLU
         vec4 b0, b1, b2, b3;
         decode(w2, s2, row, c, b0, b1, b2, b3);

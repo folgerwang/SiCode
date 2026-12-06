@@ -14,6 +14,7 @@
 
 #include "shaders_spv.h"
 
+void qw_release_mapped_pages(const void* data, size_t bytes);
 uint64_t qw_system_free_vram(const char* device_name);  // vram_query.cpp: over all processes, 0 = unknown
 uint64_t qw_available_ram();                            // vram_query.cpp: physical RAM free or in the file cache, 0 = unknown
 
@@ -75,9 +76,14 @@ public:
         vkGetPhysicalDeviceMemoryProperties(phys_, &memprops_);
 
         VkPhysicalDeviceSubgroupSizeControlProperties sscp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+        VkPhysicalDeviceMaintenance3Properties m3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+        VkPhysicalDeviceMaintenance4Properties m4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+        sscp.pNext = &m3;
+        m3.pNext = &m4;
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &sscp;
         vkGetPhysicalDeviceProperties2(phys_, &p2);
+        max_buffer_ = std::min(m3.maxMemoryAllocationSize, m4.maxBufferSize);
         if (sscp.minSubgroupSize > 32 || sscp.maxSubgroupSize < 32 || !(sscp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT))
             throw std::runtime_error("device cannot run compute shaders with subgroup size 32");
 
@@ -205,7 +211,8 @@ public:
         VK_CHECK(vkCreatePipelineLayout(dev_, &plci, nullptr, &layout_));
         for (auto& s : kShaders)
             if ((coop_ || std::strstr(s.name, "_coop") == nullptr) &&
-                (dp4a_ || std::strstr(s.name, "_dp4a") == nullptr))
+                (dp4a_ || std::strstr(s.name, "_dp4a") == nullptr) &&
+                (sparse_coop() || std::strcmp(s.name, "attention_coop_selected") != 0))
                 pipelines_[s.name] = make_pipeline(s);
         std::fprintf(stderr, "[vulkan] %s | subgroup %u-%u | shared mem %u KB | tensor cores (coop matrix f16): %s"
                              " | dp4a: %s | fp8 coop matrix: %s | copy engine: %s\n",
@@ -214,6 +221,7 @@ public:
                      dp4a_ ? "yes" : "no", coop_fp8_ ? "available" : "no", tfam_ != UINT32_MAX ? "yes" : "no");
     }
     bool coop() const { return coop_; }
+    bool sparse_coop() const { return coop_ && props_.limits.maxComputeSharedMemorySize >= 48 * 1024; }
     bool dp4a() const { return dp4a_; }
     bool copy_engine() const { return tqueue_ != VK_NULL_HANDLE; }  // async_copies() really is asynchronous
 
@@ -247,6 +255,7 @@ public:
 
     const char* device_name() const { return props_.deviceName; }
     VkDeviceSize allocated_device() const { return allocated_device_; }
+    VkDeviceSize max_buffer_size() const { return max_buffer_; }
 
     // Free device-local memory we may still allocate (budget - usage), or heap size if unknown.
     VkDeviceSize device_free() const {
@@ -279,7 +288,12 @@ public:
             bci.queueFamilyIndexCount = 2;
             bci.pQueueFamilyIndices = fams;
         }
-        VK_CHECK(vkCreateBuffer(dev_, &bci, nullptr, &b->buf));
+        VkResult result = vkCreateBuffer(dev_, &bci, nullptr, &b->buf);
+        if (result != VK_SUCCESS) {
+            delete b;
+            if (may_fail) return nullptr;
+            VK_CHECK(result);
+        }
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(dev_, b->buf, &req);
         VkMemoryAllocateFlagsInfo fi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
@@ -299,8 +313,16 @@ public:
         VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         ai.buffer = b->buf;
         b->addr = vkGetBufferDeviceAddress(dev_, &ai);
-        if (kind != Mem::Device) VK_CHECK(vkMapMemory(dev_, b->mem, 0, VK_WHOLE_SIZE, 0, (void**)&b->map));
-        else allocated_device_ += b->alloc = req.size;
+        if (kind != Mem::Device) {
+            result = vkMapMemory(dev_, b->mem, 0, VK_WHOLE_SIZE, 0, (void**)&b->map);
+            if (result != VK_SUCCESS) {
+                vkDestroyBuffer(dev_, b->buf, nullptr);
+                vkFreeMemory(dev_, b->mem, nullptr);
+                delete b;
+                if (may_fail) return nullptr;
+                VK_CHECK(result);
+            }
+        } else allocated_device_ += b->alloc = req.size;
         bufs_.push_back(b);
         return b;
     }
@@ -549,7 +571,7 @@ private:
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     std::unordered_map<std::string, VkPipeline> pipelines_;
     std::vector<Buf*> bufs_;
-    VkDeviceSize allocated_device_ = 0;
+    VkDeviceSize allocated_device_ = 0, max_buffer_ = 0;
     bool has_budget_ = false;
     bool coop_ = false, coop_fp8_ = false, dp4a_ = false;
     uint32_t tfam_ = UINT32_MAX;

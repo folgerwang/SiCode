@@ -1,0 +1,40 @@
+"""Compare GPU block selection and attention against the CPU-indexed Vulkan path."""
+import os
+from pathlib import Path
+import random
+import re
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+exe = root / ("build/Release/qwen.exe" if os.name == "nt" else "build/qwen")
+with tempfile.TemporaryDirectory(dir=root / "build") as directory:
+    model = Path(directory) / "sparse.gguf"
+    subprocess.run([sys.executable, root / "tests/make_tiny_gguf.py", model, "--sparse-prompt"], check=True)
+    rng = random.Random(74)
+    for n, chunk, tail in [(2189, 4096, 0), (4099, 2048, 3)]:
+        ids = ",".join(str(rng.randrange(512)) for _ in range(n))
+        logits = []
+        for sparse in ("0", "1"):
+            env = dict(os.environ, QW_SPARSE_PROMPT=sparse, QW_STREAM_CHUNK=str(chunk),
+                       QW_STREAM_MIN="1024", QW_TAIL_SKIP="0", QW_GPU_PROFILE="1")
+            run = subprocess.run([exe, "--model", model, "--backend", "vulkan", "--no-stats",
+                                  "--eval", ids, "--eval-split", str(tail), "--ctx", str(n), "--draft", "0"],
+                                 env=env, capture_output=True, text=True)
+            if run.returncode:
+                raise RuntimeError(f"Vulkan exited with {run.returncode}\n{run.stderr}")
+            if sparse == "1" and "attention_coop_selected " not in run.stderr:
+                shared = re.search(r"shared mem (\d+) KB", run.stderr)
+                if ("tensor cores (coop matrix f16): no" in run.stderr or
+                        "copy engine: no" in run.stderr or (shared and int(shared[1]) < 48)):
+                    print("SKIP: device does not support the streamed sparse attention path")
+                    sys.exit(0)
+                raise AssertionError("sparse attention did not run")
+            rows = [line.split() for line in run.stdout.splitlines() if line and line[0].isdigit()]
+            assert len(rows) == 10
+            logits.append([(int(t), float(v)) for t, v in rows])
+        reference, actual = logits
+        difference = max(abs(dict(reference)[token] - score) for token, score in actual[:5])
+        print(f"{n} tokens, {tail} decode steps, top token {actual[0][0]}, max top-five difference {difference:.5f}")
+        assert actual[0][0] == reference[0][0] and difference < 0.01
