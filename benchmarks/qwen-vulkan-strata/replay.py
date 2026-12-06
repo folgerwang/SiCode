@@ -109,12 +109,15 @@ def main():
     for arg in ("strata", "weights", "strata-pack", "strata-mtp", "output"):
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--mtp", "--vulkan-mtp", dest="vulkan_mtp", type=Path, required=True)
+    parser.add_argument("--cuda-sparse", action="store_true", help="Use the opt-in GPU sparse selector on CUDA")
     parser.add_argument("--soccer-repo", type=Path, help="SoccerRanking checkout for the review prompt")
     parser.add_argument("--cases", choices=CASES, nargs="+", default=CASES)
     parser.add_argument("--repetitions", choices=(1, 2, 3), type=int, default=3)
     args = parser.parse_args()
     if "review" in args.cases and not args.soccer_repo:
         parser.error("--soccer-repo is required for the review case")
+    if args.cuda_sparse and not args.cuda:
+        parser.error("--cuda-sparse requires --cuda")
     manifest = json.loads((HERE / "results.json").read_text())["manifest"]
     prompts = {case: prompt_bytes(case, args.soccer_repo) for case in args.cases}
     for case, data in prompts.items():
@@ -142,6 +145,8 @@ def main():
             parser.error(f"Unexpected tokenization for {case}")
     env = {k:v for k,v in os.environ.items() if not k.startswith(("QW_", "STRATA_"))}
     env.update(QW_DIRECT_FRAC="0.40", QW_TAIL_SKIP="0", STRATA_ROUTE_TAIL_SKIP="0", PYTHONUTF8="1")
+    if args.cuda_sparse:
+        env["QW_SPARSE_PROMPT"] = "1"
     for rep, order in enumerate(ORDERS[:args.repetitions], 1):
         for case in order:
             if case in prompts:

@@ -1487,7 +1487,8 @@ public:
             std::getenv("QW_DRAFT_VOCAB") ? std::max(0, std::atoi(std::getenv("QW_DRAFT_VOCAB"))) : (ada ? 65536 : 0);
         prompt_fast_ = enabled("QW_CUDA_PROMPT", true) && prop.major >= 8;
         project_qsa_ = prompt_fast_ && enabled("QW_PROJECT_QSA", false);
-        sparse_ = prompt_fast_ && enabled("QW_SPARSE_PROMPT", true) && prop.sharedMemPerBlock >= 48 * 1024;
+        // GPU sparse selection trades some lower-ranked logit fidelity for prompt throughput.
+        sparse_ = prompt_fast_ && enabled("QW_SPARSE_PROMPT", false) && prop.sharedMemPerBlock >= 48 * 1024;
         tune_prompt_cache_ = ada && c.hidden == 2560 && c.n_layers == 48 && c.n_experts == 512;
         if (prompt_fast_) {
             check_blas(cublasCreate(&blas_));
@@ -3060,7 +3061,7 @@ private:
                     CUDA_CHECK(cudaMemcpyAsync(host, (void*)xn_, size_t(n) * H * 4, cudaMemcpyDeviceToHost, stream_));
                 }
                 if (select) {
-                    if (project_qsa_ && (n >= 128 || projected)) {
+                    if (n >= 128 || projected) {
                         CUDA_CHECK(cudaEventRecord(route_done_, stream_));
                         project();
                         qkv_started = true;
