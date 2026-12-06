@@ -1,0 +1,254 @@
+{
+  "head": "dba0640a953bc797c817bf5bbd8d2ef6b503005a",
+  "working_tree_files": {
+    "README.md": {
+      "sha256": "e7fdfb3790f3b7c7f5b62a3837d42ff1d7a5845505659c4da9a2bb1e80c328a4",
+      "ranges": [
+        [
+          1,
+          24
+        ],
+        [
+          59,
+          77
+        ]
+      ]
+    },
+    "soccerrank/__main__.py": {
+      "sha256": "13a1a5b340cdcfc1902b62be90e508c7c71886000d5bf087e7854aadf09fb35e",
+      "ranges": [
+        [
+          1,
+          5
+        ]
+      ]
+    },
+    "soccerrank/cli.py": {
+      "sha256": "fe2e4ecc3b5c28488decbec0c865567a576027fdb3f558632fcab0d0b24f8639",
+      "ranges": [
+        [
+          24,
+          128
+        ]
+      ]
+    },
+    "soccerrank/sources/__init__.py": {
+      "sha256": "02d707cb62b8c20ae96dc26056cc597ef698891e3875c78866fdcc91d5c56904",
+      "ranges": [
+        [
+          1,
+          25
+        ]
+      ]
+    },
+    "soccerrank/sources/mlsnext.py": {
+      "sha256": "20145d8906968132ff9801b15dc684e33496a0807b48385387b6fc283385b3d7",
+      "ranges": [
+        [
+          1,
+          131
+        ]
+      ]
+    },
+    "soccerrank/store.py": {
+      "sha256": "4e8fa8da6598be995bcabc82a90a39425f0eec0808084fcc08af904a78cac02f",
+      "ranges": [
+        [
+          16,
+          72
+        ],
+        [
+          389,
+          442
+        ],
+        [
+          477,
+          545
+        ]
+      ]
+    },
+    "soccerrank/sync.py": {
+      "sha256": "6727244abf7b562f54b4ea20158e4e0849ffefb6e2a2c0844879540059cb9eb9",
+      "ranges": [
+        [
+          1,
+          143
+        ]
+      ]
+    },
+    "soccerrank/rating.py": {
+      "sha256": "46dc6a8bf97e25bbdf3b9a7ca544cb21bf04198b0a3d6f82888e1610946c3a55",
+      "ranges": [
+        [
+          1,
+          335
+        ]
+      ]
+    },
+    "deploy/youthsoccerranks-sync.timer": {
+      "sha256": "e89576450a75b52422a9d5d255d403f40ea7f86271315314b73b37d89c5fdede",
+      "ranges": [
+        [
+          1,
+          11
+        ]
+      ]
+    },
+    "deploy/youthsoccerranks-update.timer": {
+      "sha256": "b7eeda27d77f25d0782b007c0320b7f2cec3f1954e14c8092304eeaf027b48a3",
+      "ranges": [
+        [
+          1,
+          11
+        ]
+      ]
+    },
+    "soccerrank/analysis.py": {
+      "sha256": "ff0a587796b3d8ed04bbecd9b9e415ae8438cce9824da634614db72e81355f7c",
+      "ranges": [
+        [
+          60,
+          150
+        ]
+      ]
+    },
+    "soccerrank/mcp_server.py": {
+      "sha256": "a3943cc5f6716f00a42aed6a226fd352def7df69c99e297b6bc3f1628e99dff4",
+      "ranges": [
+        [
+          25,
+          104
+        ]
+      ]
+    },
+    "soccerrank/web.py": {
+      "sha256": "2823baad41ce71013c08f7dd5bd915044f0dbf4d98b31b0b05603e993a2049ac",
+      "ranges": [
+        [
+          901,
+          929
+        ],
+        [
+          1046,
+          1056
+        ]
+      ]
+    },
+    "soccerrank/match3d.py": {
+      "sha256": "7f3c0ab9a171b8249370fec0a590da090218e608eacb6ecb5033da1acb52f691",
+      "ranges": [
+        [
+          39,
+          74
+        ]
+      ]
+    },
+    "soccerrank/static/match3d/main.js": {
+      "sha256": "c17e839dddf0b26cc32e4193acdcaa87c2d7b1276a0de3523c22bdd4acfa8f98",
+      "ranges": [
+        [
+          1,
+          18
+        ],
+        [
+          237,
+          249
+        ],
+        [
+          2317,
+          2352
+        ]
+      ]
+    },
+    "soccerrank/static/match3d/sim.js": {
+      "sha256": "b17c484fb32542ae971b624d201d6ebe7573e8c0b7abcdfc597cbfcca1ebae3b",
+      "ranges": [
+        [
+          1,
+          14
+        ]
+      ]
+    },
+    "mobile/README.md": {
+      "sha256": "2df2cd69349343f99316634776aac0a35f8449ecad8fd47661067cac131dee72",
+      "ranges": [
+        [
+          1,
+          36
+        ]
+      ]
+    },
+    "mobile/capacitor.config.json": {
+      "sha256": "b6a0e64a1265eeb09e67d30601bd3329287ed6c464f0a16f050f58fed9eceeb2",
+      "ranges": [
+        [
+          1,
+          19
+        ]
+      ]
+    },
+    "android-game/README.md": {
+      "sha256": "eb6c795768fe9a3ecfa7ae710d22527f8500dc26b7d786a67c9eb13c707ba884",
+      "ranges": [
+        [
+          1,
+          24
+        ]
+      ]
+    },
+    "android-game/game.mjs": {
+      "sha256": "8c549094a6dae7208eef50d039ac64a2540ccf050222225bbdc16f79086b3081",
+      "ranges": [
+        [
+          1,
+          13
+        ]
+      ]
+    },
+    "ios-game/README.md": {
+      "sha256": "4d8141d03d81fb96108a2a2abe6d0056bbd829a7f533d83876a501d32c5ad621",
+      "ranges": [
+        [
+          1,
+          18
+        ]
+      ]
+    },
+    "ios-game/build.py": {
+      "sha256": "45e923b3454b4ccbf8bf5ca92d2b6f1188ba27fda9eb0def5576b4a205fe5349",
+      "ranges": [
+        [
+          74,
+          94
+        ]
+      ]
+    },
+    "docs/match3d-rules.md": {
+      "sha256": "578b7cf5c9bd56b4eef0dc5113c3cc87cd74c2ec372a0b4b99cdbf9bb848103c",
+      "ranges": [
+        [
+          1,
+          37
+        ]
+      ]
+    },
+    "tests/match3d_kick_contact.test.mjs": {
+      "sha256": "6e27724be97e533abf8b941277839331385b05d98bccd1c85266cec0e1c18491",
+      "ranges": [
+        [
+          1,
+          48
+        ]
+      ]
+    },
+    "scripts/match3d_headless.mjs": {
+      "sha256": "e91b6c04cf2afd5f3965054f9922dd2a632a27c909aab44511523679b67a7826",
+      "ranges": [
+        [
+          1,
+          29
+        ]
+      ]
+    }
+  }
+}

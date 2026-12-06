@@ -1,0 +1,1 @@
+Write a complete Python CSV parser with quoted newlines, escaped quotes, clear error messages, and a suite of table-driven tests. Explain the state transitions.

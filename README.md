@@ -157,6 +157,9 @@ with the reasoning effort, `--effort xhigh|high|low`; tool results are `tool` tu
 
 ## Performance
 
+The [Qwen Vulkan and Strata benchmark](benchmarks/qwen-vulkan-strata/) compares prompt processing, generation and
+request latency across five workloads on the RTX 4090. It includes all 30 measurements and a replay script.
+
 Qwen3.8-Flash-Next UD-Q4_K_XL on an RTX 5090 (32 GB) with 192 GB of RAM, Windows 11, 256K context, greedy, thinking
 off, expert cache started from saved usage statistics, about 3.4 GB of VRAM held by other programs. Generation is
 400 tokens on five coding prompts, one run each, so expect about 10% run-to-run drift.

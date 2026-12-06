@@ -1,0 +1,35 @@
+[vulkan] NVIDIA GeForce RTX 4090 | subgroup 32-32 | shared mem 48 KB | tensor cores (coop matrix f16): yes | dp4a: yes | fp8 coop matrix: available | copy engine: yes
+[vulkan] dense weights uploaded in 1.8s
+[vulkan] VRAM: 20.7 GB free at start, 6.4 GB dense weights and state, 0.4 GB K/V caches for the first 16384 tokens of context, 11.9 GB left for experts
+[vulkan] expert cache: 3703 slots = 11.0 GB of VRAM (15% of 25088 experts, 74.6 GB); 12 CPU threads compute the rest from RAM
+[vulkan] hidden 2560, hc 4, experts 512 (top 10, inter 640, Q4_K/Q5_1), vocab 248320; layer 0: hc_down 320x10240 q8 hc_up 10240x320 q8 hc_inject 4x10240 f32 router 512x2560 f32 sgate 1x2560 f32 sh_gate 640x2560 q8 sh_down 2560x640 q8 qkv 10240x2560 q8 z 6144x2560 q8 alpha 48x2560 f32 out 2560x6144 q8 q 0x0 f32 o 0x0 f32 lm_head 248320x2560 q8
+[vulkan] preloaded 3703 experts (by usage stats) in 2.1s
+[vulkan] expert arena: 74.6 GB in host memory the card reads directly, filled in 13.3s
+[vulkan] touched 5.7 GB of experts in RAM in 0.0s
+[vulkan backend, 48 layers, 1224 tensors, ready in 17.8s]
+
+[prefill 43 tok 71.5 tok/s | gen 400 tok 49.39 tok/s | ctx 444 | 261 of 400 tokens from accepted drafts, 124 draft passes | 24 suffix tokens accepted in 19 windows (draft 0.39s, verify 7.18s, accept 0.07s)]
+[vulkan] expert lookups: 193517 on the GPU (cached), 42185 on the CPU; 5099 cache fills
+[vulkan] 36053 experts computed on the CPU; 0 lookups left out (QW_TAIL_SKIP=0)
+[vulkan] 21418 more lookups on the GPU from experts copied for one layer; 22490 experts copied inside a layer (40% of a layer's missed experts on average)
+[vulkan] moe time: 2.34s waiting for the GPU, 4.07s CPU experts, 0.00s cache fills
+[vulkan] of the CPU time: 0.04s tables, 0.29s submit; pass tail (output head and final wait) 0.19s
+[vulkan] host: 1.50s recording a layer's commands, 0.15s in 7786 submits before a wait; the GPU part outlasted the CPU part 5018 times, 0.79s (QW_PROFILE=3)
+[vulkan] lag:  0 missed experts:   219 layers, 0.0 copied, CPU part   0 us, GPU part late in 100%, by 136 us on average
+[vulkan] lag:  1 missed experts:   365 layers, 0.0 copied, CPU part  80 us, GPU part late in 89%, by  64 us on average
+[vulkan] lag:  2 missed experts:   485 layers, 1.0 copied, CPU part 107 us, GPU part late in 100%, by 160 us on average
+[vulkan] lag:  3 missed experts:   556 layers, 1.0 copied, CPU part 192 us, GPU part late in 91%, by  83 us on average
+[vulkan] lag:  4 missed experts:   574 layers, 2.0 copied, CPU part 212 us, GPU part late in 100%, by 196 us on average
+[vulkan] lag:  5 missed experts:   539 layers, 2.0 copied, CPU part 312 us, GPU part late in 90%, by 112 us on average
+[vulkan] lag:  6 missed experts:   558 layers, 2.0 copied, CPU part 397 us, GPU part late in 52%, by  57 us on average
+[vulkan] lag:  7 missed experts:   563 layers, 3.0 copied, CPU part 426 us, GPU part late in 90%, by 143 us on average
+[vulkan] lag:  8 missed experts:   521 layers, 3.0 copied, CPU part 509 us, GPU part late in 60%, by  74 us on average
+[vulkan] lag:  9 missed experts:   466 layers, 4.0 copied, CPU part 544 us, GPU part late in 87%, by 132 us on average
+[vulkan] lag: 10 missed experts:   355 layers, 4.0 copied, CPU part 630 us, GPU part late in 55%, by  74 us on average
+[vulkan] lag: 11 missed experts:   372 layers, 4.0 copied, CPU part 728 us, GPU part late in 31%, by  48 us on average
+[vulkan] lag: 12 missed experts:   305 layers, 5.0 copied, CPU part 752 us, GPU part late in 56%, by  79 us on average
+[vulkan] lag: 13 missed experts:   250 layers, 5.0 copied, CPU part 849 us, GPU part late in 26%, by  65 us on average
+[vulkan] lag: 14 missed experts:   227 layers, 6.0 copied, CPU part 868 us, GPU part late in 51%, by  82 us on average
+[vulkan] lag: 15 missed experts:   781 layers, 7.6 copied, CPU part 1475 us, GPU part late in 31%, by 155 us on average
+[vulkan] outside the moe: 0.85s embeddings; sparse attention 0.00s GPU wait, 0.00s selection, 0.04s key update
+[vulkan] 13517 distinct experts used; a cache holding the hottest would serve 77% of lookups

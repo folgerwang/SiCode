@@ -1,0 +1,80 @@
+[vulkan] NVIDIA GeForce RTX 4090 | subgroup 32-32 | shared mem 48 KB | tensor cores (coop matrix f16): yes | dp4a: yes | fp8 coop matrix: available | copy engine: yes
+[vulkan] dense weights uploaded in 1.8s
+[vulkan] VRAM: 20.3 GB free at start, 6.4 GB dense weights and state, 0.4 GB K/V caches for the first 16384 tokens of context, 11.4 GB left for experts
+[vulkan] expert cache: 3703 slots = 11.0 GB of VRAM (15% of 25088 experts, 74.6 GB); 12 CPU threads compute the rest from RAM
+[vulkan] hidden 2560, hc 4, experts 512 (top 10, inter 640, Q4_K/Q5_1), vocab 248320; layer 0: hc_down 320x10240 q8 hc_up 10240x320 q8 hc_inject 4x10240 f32 router 512x2560 f32 sgate 1x2560 f32 sh_gate 640x2560 q8 sh_down 2560x640 q8 qkv 10240x2560 q8 z 6144x2560 q8 alpha 48x2560 f32 out 2560x6144 q8 q 0x0 f32 o 0x0 f32 lm_head 248320x2560 q8
+[vulkan] preloaded 3703 experts (by usage stats) in 2.1s
+[vulkan] expert arena: 74.6 GB in host memory the card reads directly, filled in 13.0s
+[vulkan] touched 5.7 GB of experts in RAM in 0.0s
+[vulkan backend, 48 layers, 1224 tensors, ready in 17.5s]
+[vulkan] K/V caches grown to 32768 tokens (0.8 GB); 0 expert slots cached
+
+[prefill 24093 tok 831.8 tok/s | gen 1 tok 19.65 tok/s | ctx 24095]
+[vulkan] expert lookups: 19834 on the GPU (cached), 935 on the CPU; 421 cache fills
+[vulkan] 739 experts computed on the CPU; 0 lookups left out (QW_TAIL_SKIP=0)
+[vulkan] 85 more lookups on the GPU from experts copied for one layer; 486 experts copied inside a layer (40% of a layer's missed experts on average)
+[vulkan] prompt reading: 11544746 lookups on experts streamed to the GPU (143.7 GB sent); 0.00s waiting for them, 0.76s giving the VRAM back to the cache
+[vulkan] moe time: 17.06s waiting for the GPU, 6.08s CPU experts, 0.00s cache fills
+[vulkan] of the CPU time: 0.09s tables, 5.94s submit; pass tail (output head and final wait) 0.01s
+[vulkan] host: 3.23s recording a layer's commands, 0.02s in 551 submits before a wait; the GPU part outlasted the CPU part 0 times, 0.00s (QW_PROFILE=3)
+[vulkan] outside the moe: 4.25s embeddings; sparse attention 0.00s GPU wait, 0.01s selection, 0.02s key update
+[vulkan] 24224 distinct experts used; a cache holding the hottest would serve 17% of lookups
+[gpu profile] total 22595.2 ms
+  dn_qkv                         3850.91 ms      180 calls
+  q4_gemm_coop_expert_q4k_swiglu   3565.11 ms       94 calls
+  dn_z                           2048.42 ms      180 calls
+  attention_coop_selected        1967.01 ms       24 calls
+  dn_out                         1701.32 ms      180 calls
+  dn_prompt_recurrence           1667.26 ms       72 calls
+  q4_gemm_coop_expert_q51        1573.51 ms       86 calls
+  hc_down                         941.30 ms      511 calls
+  attn_q                          930.40 ms       60 calls
+  hc_up                           677.70 ms      511 calls
+  q4_hc_norm                      352.11 ms      243 calls
+  qsa_coop_scores                 336.88 ms       24 calls
+  q4_moe_combine_hc               294.43 ms      240 calls
+  q4_hc_mix                       291.95 ms      511 calls
+  q4_gemm_coop_q8_swiglu          282.20 ms       96 calls
+  dn_prompt_prepare               218.50 ms       72 calls
+  q4_gemm_coop_expert_q8          179.31 ms       10 calls
+  q4_hc_combine                   159.99 ms       96 calls
+  shared_down                     148.98 ms      240 calls
+  attn_o                          137.69 ms       60 calls
+  gated_norm_sigmoid              127.33 ms      180 calls
+  router                          124.55 ms      240 calls
+  hc_inject                       100.80 ms      216 calls
+  mtp_eh                           84.43 ms       27 calls
+  shared_gate                      74.42 ms      240 calls
+  dn_alpha                         70.04 ms       72 calls
+  dense_tile_pack_f32              68.24 ms      288 calls
+  dn_beta                          67.48 ms       72 calls
+  moe_route                        67.44 ms       96 calls
+  q4_gemm_coop_expert_q5k_swiglu     64.06 ms        2 calls
+  indexer_q                        58.26 ms       24 calls
+  attn_k                           55.51 ms       87 calls
+  qsa_coop_select                  52.80 ms       24 calls
+  ple_key                          51.61 ms        5 calls
+  qk_norm_rope_kv16                38.52 ms       87 calls
+  attn_v                           33.45 ms       87 calls
+  indexer_k                        24.58 ms       24 calls
+  dense_tile_pack_q8               22.27 ms      216 calls
+  add_rmsnorm                      16.32 ms       27 calls
+  qsa_coop_prepare                 15.26 ms       24 calls
+  ple_value                        11.27 ms        5 calls
+  q4_ple_gate                      10.88 ms        5 calls
+  q4_ple_conv                       8.72 ms        5 calls
+  q4_hc_cat                         4.36 ms       27 calls
+  lm_head                           3.96 ms        4 calls
+  q4_expert_q4k_swiglu              2.67 ms      141 calls
+  attention_qsa_kv16                2.60 ms       36 calls
+  q4_hc_step                        2.28 ms      295 calls
+  q4_expert_q51                     1.72 ms      129 calls
+  deltanet_tiled                    1.11 ms      108 calls
+  moe_route_handoff                 1.07 ms      144 calls
+  q4_matmul_q8_swiglu               0.92 ms      144 calls
+  conv1d                            0.45 ms      108 calls
+  attn_combine                      0.29 ms       36 calls
+  q4_expert_q8                      0.25 ms       15 calls
+  q4_matmul_alpha_beta              0.23 ms      108 calls
+  q4_expert_q5k_swiglu              0.05 ms        3 calls
+  token_select                      0.01 ms        2 calls
