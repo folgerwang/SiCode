@@ -58,9 +58,11 @@ def measure(engine, case, rep, args, shards, ids, cap, env):
                                      "--format=csv,noheader,nounits"], text=True).strip()
     start = time.monotonic()
     with stem.with_suffix(".out").open("wb") as out, stem.with_suffix(".log").open("wb") as err:
-        if engine == "vk12":
+        if engine in ("vk12", "cuda"):
             shutil.copyfile(HERE / "profiles/vk-prior.bin", shards[0].parent / "expert_usage.bin")
-            cmd = [args.vulkan, "--model", shards[0].parent, "--backend", "vulkan", "--threads", "12",
+            backend = "cuda" if engine == "cuda" else "vulkan"
+            exe = args.cuda if engine == "cuda" else args.vulkan
+            cmd = [exe, "--model", shards[0].parent, "--backend", backend, "--threads", "12",
                    "--mtp", args.vulkan_mtp, "--draft", "3", "--greedy", "--no-think", "--expert-cache",
                    "11264", "-n", str(cap), "-f", args.output / f"{case}.txt"]
             subprocess.run(cmd, stdout=out, stderr=err, timeout=480, check=True,
@@ -74,12 +76,12 @@ def measure(engine, case, rep, args, shards, ids, cap, env):
                    "--mtp", args.strata_mtp, "--max-context", "262144", "--prefill", "auto", "--pool-workers", "15"]
             run_strata(cmd, ids, cap, out, err, env)
     process_s = time.monotonic() - start
-    if engine == "vk12":
+    if engine in ("vk12", "cuda"):
         log = stem.with_suffix(".log").read_text(errors="replace")
         m = re.search(r"prefill (\d+) tok ([\d.]+) tok/s \| gen (\d+) tok ([\d.]+) tok/s", log)
         cache = re.search(r"slots = ([\d.]+) GB of VRAM", log)
-        if not (m and cache and "expert arena: 74.6 GB" in log):
-            raise ValueError(f"Unexpected Vulkan configuration or timings in {stem}.log")
+        if not (m and cache and (engine == "cuda" or "expert arena: 74.6 GB" in log)):
+            raise ValueError(f"Unexpected {engine} configuration or timings in {stem}.log")
         n, pp, g, dt = map(float, m.groups())
         prompt_s, generation_s, cache_gib = n / pp, g / dt, float(cache[1])
     else:
@@ -101,8 +103,12 @@ def measure(engine, case, rep, args, shards, ids, cap, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("vulkan", "strata", "weights", "vulkan-mtp", "strata-pack", "strata-mtp", "output"):
+    backend = parser.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--cuda", type=Path, help="CUDA-enabled qwen executable")
+    backend.add_argument("--vulkan", type=Path, help="Vulkan-enabled qwen executable")
+    for arg in ("strata", "weights", "strata-pack", "strata-mtp", "output"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--mtp", "--vulkan-mtp", dest="vulkan_mtp", type=Path, required=True)
     parser.add_argument("--soccer-repo", type=Path, help="SoccerRanking checkout for the review prompt")
     parser.add_argument("--cases", choices=CASES, nargs="+", default=CASES)
     parser.add_argument("--repetitions", choices=(1, 2, 3), type=int, default=3)
@@ -131,7 +137,7 @@ def main():
         template = args.output / f"{case}-template.json"
         template.write_text(json.dumps([f"<|im_start|>user\n{data.decode()}<|im_end|>\n<|im_start|>assistant\n",
                                         "<think>\n\n</think>\n\n"]), encoding="utf8")
-        ids[case] = subprocess.check_output([args.vulkan, "--model", weights, "--tokenize-file", template]).decode().split()
+        ids[case] = subprocess.check_output([args.cuda or args.vulkan, "--model", weights, "--tokenize-file", template]).decode().split()
         if len(ids[case]) != manifest[case]["input_tokens"]:
             parser.error(f"Unexpected tokenization for {case}")
     env = {k:v for k,v in os.environ.items() if not k.startswith(("QW_", "STRATA_"))}
@@ -139,7 +145,8 @@ def main():
     for rep, order in enumerate(ORDERS[:args.repetitions], 1):
         for case in order:
             if case in prompts:
-                engines = ["vk12", "strata"] if (CASES.index(case) + rep) % 2 else ["strata", "vk12"]
+                backend = "cuda" if args.cuda else "vk12"
+                engines = [backend, "strata"] if (CASES.index(case) + rep) % 2 else ["strata", backend]
                 for engine in engines:
                     measure(engine, case, rep, args, shards, ids[case], manifest[case]["output_cap"], env)
 

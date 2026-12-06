@@ -1,4 +1,4 @@
-"""Compare GPU block selection and attention against the CPU-indexed Vulkan path."""
+"""Compare GPU block selection and attention against the CPU-indexed path on the same backend."""
 import os
 from pathlib import Path
 import random
@@ -9,6 +9,9 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 exe = root / ("build/Release/qwen.exe" if os.name == "nt" else "build/qwen")
+backend = sys.argv[1] if len(sys.argv) > 1 else "vulkan"
+if backend not in ("cuda", "vulkan"):
+    raise SystemExit("usage: check_sparse_prompt.py [cuda|vulkan]")
 with tempfile.TemporaryDirectory(dir=root / "build") as directory:
     model = Path(directory) / "sparse.gguf"
     subprocess.run([sys.executable, root / "tests/make_tiny_gguf.py", model, "--sparse-prompt"], check=True)
@@ -19,12 +22,14 @@ with tempfile.TemporaryDirectory(dir=root / "build") as directory:
         for sparse in ("0", "1"):
             env = dict(os.environ, QW_SPARSE_PROMPT=sparse, QW_STREAM_CHUNK=str(chunk),
                        QW_STREAM_MIN="1024", QW_TAIL_SKIP="0", QW_GPU_PROFILE="1")
-            run = subprocess.run([exe, "--model", model, "--backend", "vulkan", "--no-stats",
+            run = subprocess.run([exe, "--model", model, "--backend", backend, "--no-stats",
                                   "--eval", ids, "--eval-split", str(tail), "--ctx", str(n), "--draft", "0"],
                                  env=env, capture_output=True, text=True)
             if run.returncode:
-                raise RuntimeError(f"Vulkan exited with {run.returncode}\n{run.stderr}")
-            if sparse == "1" and "attention_coop_selected " not in run.stderr:
+                raise RuntimeError(f"{backend} exited with {run.returncode}\n{run.stderr}")
+            if sparse == "1" and backend == "cuda" and not re.search(r"sparse attention batches [1-9]", run.stderr):
+                raise AssertionError("CUDA sparse attention did not run")
+            if sparse == "1" and backend == "vulkan" and "attention_coop_selected " not in run.stderr:
                 shared = re.search(r"shared mem (\d+) KB", run.stderr)
                 if ("tensor cores (coop matrix f16): no" in run.stderr or
                         "copy engine: no" in run.stderr or (shared and int(shared[1]) < 48)):
