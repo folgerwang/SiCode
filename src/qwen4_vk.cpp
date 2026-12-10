@@ -275,6 +275,9 @@ public:
                          tot ? 100.0 * kv_page_hits_ / tot : 100.0,
                          (unsigned long long)kv_page_evicts_, (unsigned long long)kv_page_writebacks_,
                          (unsigned long long)kv_host_fallbacks_);
+            if (kv_prompt_stage_bytes_)
+                std::fprintf(stderr, "[vulkan] staged sparse prompt KV: %.2f MiB from host\n",
+                             kv_prompt_stage_bytes_ / 1048576.0);
         }
         if (std::getenv("QW_PROFILE"))
         {
@@ -513,6 +516,7 @@ private:
     Buf* hvcache_ = nullptr;           // full-context V backing in host RAM (Mem::HostRead)
     Buf* kv_tbl_ = nullptr;            // device-readable block tables (Mem::HostUpload)
     uint64_t kv_page_hits_ = 0, kv_page_misses_ = 0, kv_page_evicts_ = 0, kv_page_writebacks_ = 0, kv_host_fallbacks_ = 0;
+    uint64_t kv_prompt_stage_bytes_ = 0;
     VulkanOptions opt_;
     int pos_ = 0, saved_pos_ = 0;
     Gpu gpu_;
@@ -2060,6 +2064,28 @@ private:
         gpu_.dispatch("qsa_coop_select", Select{ey_.addr(), act_.addr(), (uint32_t)pos, cr, top, stride}, n);
         gpu_.barrier();
     }
+    // GPU block selection has finished with ey_ before attention starts. Stage spilled
+    // pages there once per long prompt batch so each query can gather keys/values locally.
+    std::pair<uint64_t, uint64_t> prompt_host_kv(const KvLayer& layer, int end_pos) {
+        const uint64_t host_k = hkcache_->addr + layer.host_off, host_v = hvcache_->addr + layer.host_off;
+        const int blocks = (end_pos + layer.blk_size - 1) / layer.blk_size;
+        const VkDeviceSize bytes = (VkDeviceSize)blocks * layer.blk_bytes;
+        const VkDeviceSize scratch = (VkDeviceSize)acts_cap_ * c_.top_k * c_.hidden * sizeof(float);
+        if (blocks <= layer.vram_blks || bytes > scratch / 2) return {host_k, host_v};
+        for (int b = 0; b < blocks;) {
+            if (!(layer.blk_to_ent[b] & KV_HOST_BIT)) { ++b; continue; }
+            const int first = b++;
+            while (b < blocks && (layer.blk_to_ent[b] & KV_HOST_BIT)) ++b;
+            const VkDeviceSize offset = (VkDeviceSize)first * layer.blk_bytes;
+            const VkDeviceSize count = (VkDeviceSize)(b - first) * layer.blk_bytes;
+            gpu_.copy(hkcache_, layer.host_off + offset, ey_.b, ey_.off + offset, count);
+            gpu_.copy(hvcache_, layer.host_off + offset, ey_.b, ey_.off + bytes + offset, count);
+            kv_prompt_stage_bytes_ += 2 * count;
+        }
+        gpu_.barrier();
+        return {ey_.addr(), ey_.addr() + bytes};
+    }
+
     // Returns with a command buffer open; `deferred` collects the QSA layers whose keys the CPU caches after
     // the pass (dense attention), the others sync here to get their selection mask.
     void attention(int l, int n, int pos, std::vector<QsaUpdate>& deferred, bool kv_only = false) {
@@ -2169,6 +2195,7 @@ private:
         if (selected_ids) {
             if (paged_kv_) {
                 const KvLayer& L = kv_layers_[s];
+                const auto [host_k, host_v] = prompt_host_kv(L, pos + n);
                 struct SparseAttentionPaged {
                     uint64_t q, k, v, gate, output, ids; uint32_t pos, heads, kv_heads, cr, top; float scale;
                     uint64_t hk, hv, blk_table; uint32_t kv_blk;
@@ -2176,7 +2203,7 @@ private:
                 gpu_.dispatch("attention_coop_selected_paged", SparseAttentionPaged{qo_.addr(), kcache_->addr + L.vram_off,
                     vcache_->addr + L.vram_off, qg_.addr(), att_.addr(), act_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads,
                     (uint32_t)c_.n_kv_heads, (uint32_t)w_.layers[l].compress, (uint32_t)qsa_.top_blocks(l),
-                    1.f / std::sqrt((float)c_.head_dim), hkcache_->addr + L.host_off, hvcache_->addr + L.host_off,
+                    1.f / std::sqrt((float)c_.head_dim), host_k, host_v,
                     kv_tbl_->addr + L.tbl_off, (uint32_t)L.blk_size}, n, c_.n_kv_heads);
             } else {
                 struct SparseAttention {

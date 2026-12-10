@@ -587,3 +587,28 @@ expert dispatch around copies, and changing the CPU/GPU work split had mixed or 
 The release keeps the three-token draft window and the prior expert scheduler. Raw logs and test
 drivers are under `build/mtp-commit`. The prior executable, source changes and untracked shaders
 are in `backups/vulkan-before-mtp-commit-20261204-230330`.
+
+### Paged KV prefill carryover, RTX 5090 (2026-12-10)
+
+On branch `feat/vulkan-paged-kv`, GPU-selected sparse prefill now copies runs of spilled KV pages into
+idle expert-output scratch once per layer and batch. The persistent VRAM pool and page map still serve
+decode. If the scratch region is too small for the logical addresses, the shader reads host pages directly.
+
+Each fresh process read the same 20,865-token source-review prompt and generated a complete five-field
+JSON answer. The RTX 5090 machine had 256 GiB installed RAM and about 212 GiB available at launch.
+Vulkan used the resident expert arena, a requested 19 GiB expert cache, FP16 KV and an 8,192-token
+stream chunk cap. Strata 0.1.59 used INT8 KV, an 18.91 GiB expert cache and the same chunk cap.
+
+| Configuration | Prefill tok/s, individual runs | Peak process working set |
+|---|---|---:|
+| Branch tip 0ea2e63, contiguous KV | 3,906.5 | 159.0 GiB |
+| Branch tip, 8K resident paged KV | 2,090.5 / 2,112.4 | 160.2 GiB |
+| Branch tip, 32K resident paged KV | 3,918.3 | 159.8 GiB |
+| Staged host pages, 8K resident paged KV | 3,800.4 / 3,804.2 / 3,823.6 | 160.2 GiB |
+| Strata, resident experts | 4,768 (one run) | 105.4 GiB |
+
+The final Vulkan build staged 441 MiB across the request, retained the 208 MiB KV pool and grew
+host KV backing to 832 MiB. All runs matched the expected JSON. Run `python tests/check_sparse_prompt.py`
+to compare contiguous, fully resident and forced-spill KV including split prefill and three decode
+steps. The script accepts a Release executable path for isolated builds. Local raw reports and logs
+are under `build/paged-carry`. The measurements cover long-prompt prefill on the 5090.

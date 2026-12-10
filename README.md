@@ -141,9 +141,14 @@ the draft layer's KV cache directly. The controls below can be set before starti
 The expert cache takes the VRAM that is free on the card when the engine starts, less a 2 GB margin (on NVIDIA under
 Windows, where the driver reports what all programs use; elsewhere 6 GB). `--expert-cache MB` caps it, 0 = none. It
 never takes more than is free: an overcommitted card is much slower. Closing other programs that hold VRAM is the
-easiest way to make the model faster. The K/V caches of the attention layers start at 16,384 tokens and double as
-the conversation grows, so the 256K context limit costs no VRAM until it is used; when they grow, the VRAM comes out
-of the expert cache.
+easiest way to make the model faster.
+
+Vulkan keeps a fixed pool of KV pages in VRAM. The default pool covers 8,192 tokens per attention layer.
+`QW_KV_PAGES` sets the resident token budget per layer, rounded up to whole pages. Host backing grows
+with the conversation. During long prompts with GPU sparse selection, spilled keys and values are copied
+once per layer and batch into available expert scratch space so the attention queries can reuse them.
+When the batch lacks sufficient scratch space, attention reads the host pages directly. Set
+`QW_KV_PAGED=0` to run the contiguous VRAM cache for comparison.
 
 Speculative decoding: with the model's MTP draft head (`mtp-*.gguf` one directory above the shards, where setup puts
 it) the Vulkan backend drafts up to 3 tokens per pass (`--draft N`, 0 = off) and verifies them together. A drafted
