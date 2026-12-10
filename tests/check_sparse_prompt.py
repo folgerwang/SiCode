@@ -22,6 +22,9 @@ with tempfile.TemporaryDirectory(dir=root / "build") as directory:
             env = dict(os.environ, QW_SPARSE_PROMPT=sparse, QW_STREAM_CHUNK=str(chunk),
                        QW_STREAM_MIN="1024", QW_TAIL_SKIP="0", QW_GPU_PROFILE="1",
                        QW_KV_BITS=str(bits), QW_KV_PAGED=str(int(pages > 0)), QW_KV_PAGES=str(pages), QW_KV_START="63")
+            # Compare the paged default against explicit INT8 with forced spills. Also test the contiguous default.
+            if (bits == 8 and pages == 8192) or (pages == 0 and sparse == "0"):
+                env.pop("QW_KV_BITS")
             dump = Path(directory) / "tail.logits"
             dump_args = ["--eval-logits", dump] if tail and bits < 16 else []
             run = subprocess.run([exe, "--model", model, "--backend", "vulkan", "--no-stats",

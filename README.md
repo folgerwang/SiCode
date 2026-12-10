@@ -150,8 +150,8 @@ once per layer and batch into available expert scratch space so the attention qu
 When the batch lacks sufficient scratch space, attention reads the host pages directly. Set
 `QW_KV_PAGED=0` to run the contiguous VRAM cache for comparison.
 
-Set `QW_KV_BITS=8` or `QW_KV_BITS=4` to compress both keys and values in the Vulkan page pool and
-its host backing. The default is `16` (FP16). Each group of 32 values shares an FP16 minimum and
+The Vulkan page pool and its host backing use 8-bit keys and values by default. Set `QW_KV_BITS=4`
+for a smaller cache or `QW_KV_BITS=16` for FP16. In the quantized formats, each group of 32 values shares an FP16 minimum and
 step. Including that metadata, 8-bit pages use 56.25% of the FP16 space and 4-bit pages use 31.25%.
 Decode reads packed pages directly. For large prompt batches, the engine expands one layer at a time
 into existing scratch space for FP16 cooperative attention when it fits. `QW_KV_PAGES` still counts

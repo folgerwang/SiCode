@@ -619,7 +619,7 @@ are under `build/paged-carry`. The measurements cover long-prompt prefill on the
 and of V after projection. Groups contain 32 features and share an FP16 minimum and step. The
 writer packs directly into the page indicated by the page table. Decode reconstructs groups in its
 split-K attention shader. Tiled prompt attention expands the layer into existing expert scratch once
-per batch. The FP16 cache remains the default.
+per batch. The paged Vulkan cache defaults to 8-bit. Set `QW_KV_BITS=16` for the FP16 baseline.
 
 Qwen3.8-Flash-Next UD-Q4_K_XL, RTX 5090, 256 GiB installed RAM, 211.6–213.6 GiB available
 at process launch. Each benchmark used a fresh process, greedy generation, 8,192 resident KV

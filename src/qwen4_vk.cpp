@@ -855,7 +855,9 @@ private:
         const char* kp = std::getenv("QW_KV_PAGED");
         const char* kpages = std::getenv("QW_KV_PAGES");
         paged_kv_ = n_full > 0 && !(kp && std::atoi(kp) == 0);
-        if (const char* bits = std::getenv("QW_KV_BITS")) {
+        const char* bits = std::getenv("QW_KV_BITS");
+        if (!bits && paged_kv_) bits = "8";
+        if (bits) {
             if (std::strcmp(bits, "8") == 0) {
                 kv_bits_ = 8;
                 kv_kernels_ = {"qk_norm_rope_kv8_paged", "attention_kv8_paged", "attention_qsa_kv8_paged", "kv_expand_8"};
