@@ -1,0 +1,28 @@
+// One subgroup packs a 16 x 16 tile. Matrix fragments can then be loaded
+// contiguously from device memory by all the prompt's output tiles.
+#version 460
+#include "common.glsl"
+#include "q4_codec.glsl"
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Packed { uvec4 v[]; };
+layout(push_constant) uniform PC {
+    uint64_t src, scales, dst;
+    uint rows, cols, stride;
+} pc;
+void main() {
+    uint kt = gl_GlobalInvocationID.x / 32u, lane = gl_LocalInvocationID.x % 32u;
+    if (kt >= pc.cols / 16u) return;
+    uint row = gl_WorkGroupID.y * 16u + lane / 2u, col = kt * 16u + lane % 2u * 8u;
+    vec4 a = vec4(0), b = vec4(0);
+    if (row < pc.rows) {
+#ifdef C_Q8
+        decode8(pc.src, pc.scales, pc.cols, row, col / 8u, a, b);
+#else
+        uint i = (row * pc.stride + col) / 4u;
+        a = F4(pc.src).v[i]; b = F4(pc.src).v[i + 1u];
+#endif
+    }
+    uint tile = gl_WorkGroupID.y * (pc.cols / 16u) + kt;
+    Packed(pc.dst).v[tile * 32u + lane] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw),
+                                                 packHalf2x16(b.xy), packHalf2x16(b.zw));
+}

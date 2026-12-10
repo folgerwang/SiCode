@@ -124,9 +124,25 @@ public:
                     m.BType == VK_COMPONENT_TYPE_FLOAT16_KHR && m.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                     m.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && m.scope == VK_SCOPE_SUBGROUP_KHR)
                     coop_ = true;
+                if (q12.shaderInt8 && m.MSize == 16 && m.NSize == 16 && m.KSize == 32 &&
+                    m.AType == VK_COMPONENT_TYPE_SINT8_KHR && m.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                    m.CType == VK_COMPONENT_TYPE_SINT32_KHR && m.ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                    !m.saturatingAccumulation && m.scope == VK_SCOPE_SUBGROUP_KHR)
+                    coop_i8_ = true;
                 if ((int)m.AType == 1000491002) coop_fp8_ = true;  // VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT
             }
         }
+        const char* kv_i8 = std::getenv("QW_ATTN_I8");
+        attn_i8_ = coop_i8_ && sparse_coop() && kv_i8 && std::atoi(kv_i8) != 0;
+        if (kv_i8 && std::atoi(kv_i8) != 0)
+            std::fprintf(stderr, "[vulkan] INT8 KV cache: %s\n", attn_i8_ ? "enabled" : "unavailable on this device");
+        const char* mmq = std::getenv("QW_MMQ");
+        // The fused gate/up pipeline uses 38 KiB of workgroup memory.
+        coop_i8_ = coop_ && coop_i8_ && props_.limits.maxComputeSharedMemorySize >= 38 * 1024 &&
+                   mmq && std::atoi(mmq) != 0;
+        if (mmq && std::atoi(mmq) != 0)
+            std::fprintf(stderr, "[vulkan] streamed expert MMQ: %s\n",
+                         coop_i8_ ? "enabled (16x16x32 INT8)" : "unavailable on this device or configuration");
         if (coop_) enable.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
         // a transfer-only queue family = dedicated copy engine for asynchronous expert uploads
         for (uint32_t i = 0; i < qn; i++)
@@ -152,6 +168,7 @@ public:
         f13.pNext = coop_ ? &ecm : nullptr;
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
         f12.bufferDeviceAddress = VK_TRUE;
+        f12.shaderInt8 = (coop_i8_ || attn_i8_) ? VK_TRUE : VK_FALSE;
         f12.shaderFloat16 = coop_ ? VK_TRUE : VK_FALSE;
         f12.pNext = &f13;
         VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -205,7 +222,10 @@ public:
         VK_CHECK(vkCreatePipelineLayout(dev_, &plci, nullptr, &layout_));
         for (auto& s : kShaders)
             if ((coop_ || std::strstr(s.name, "_coop") == nullptr) &&
-                (dp4a_ || std::strstr(s.name, "_dp4a") == nullptr))
+                (dp4a_ || std::strstr(s.name, "_dp4a") == nullptr) &&
+                (attn_i8_ || (std::strstr(s.name, "_kv8") == nullptr && std::strcmp(s.name, "attention_coop_selected_i8") != 0)) &&
+                (coop_i8_ || std::strncmp(s.name, "mmq_", 4) != 0) &&
+                (sparse_coop() || std::strcmp(s.name, "attention_coop_selected") != 0))
                 pipelines_[s.name] = make_pipeline(s);
         std::fprintf(stderr, "[vulkan] %s | subgroup %u-%u | shared mem %u KB | tensor cores (coop matrix f16): %s"
                              " | dp4a: %s | fp8 coop matrix: %s | copy engine: %s\n",
@@ -213,6 +233,9 @@ public:
                      props_.limits.maxComputeSharedMemorySize / 1024, coop_ ? "yes" : "no",
                      dp4a_ ? "yes" : "no", coop_fp8_ ? "available" : "no", tfam_ != UINT32_MAX ? "yes" : "no");
     }
+    bool coop_i8() const { return coop_i8_; }
+    bool attn_i8() const { return attn_i8_; }
+    bool sparse_coop() const { return coop_ && props_.limits.maxComputeSharedMemorySize >= 48 * 1024; }
     bool coop() const { return coop_; }
     bool dp4a() const { return dp4a_; }
     bool copy_engine() const { return tqueue_ != VK_NULL_HANDLE; }  // async_copies() really is asynchronous
@@ -551,7 +574,7 @@ private:
     std::vector<Buf*> bufs_;
     VkDeviceSize allocated_device_ = 0;
     bool has_budget_ = false;
-    bool coop_ = false, coop_fp8_ = false, dp4a_ = false;
+    bool coop_ = false, coop_i8_ = false, attn_i8_ = false, coop_fp8_ = false, dp4a_ = false;
     uint32_t tfam_ = UINT32_MAX;
     VkQueue tqueue_ = VK_NULL_HANDLE;
     VkCommandPool tpool_ = VK_NULL_HANDLE;

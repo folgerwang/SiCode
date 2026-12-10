@@ -1,0 +1,163 @@
+// Causal GQA on complete 16-query tiles with fp16 K/V and fp32 accumulators.
+// Four subgroups score 64 keys, then each computes 64 of the output features.
+#version 460
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t q, k, v, gate, output_, mask;
+    uint pos, heads, kv_heads, cr, mask_words;
+    float scale;
+} pc;
+#define A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ROW gl_CooperativeMatrixLayoutRowMajor
+#define COL gl_CooperativeMatrixLayoutColumnMajor
+shared uvec4 queries[16 * 32];
+shared float tile[16 * 64];
+shared uint probs[16 * 32];
+#ifdef SELECTED
+// One query and its grouped query heads share the same selected keys and values.
+// One extra vector per row staggers the banks used by adjacent keys.
+const uint gatherStride = 33u;
+shared uvec4 gathered[64 * gatherStride];
+shared uint physical[64];
+#endif
+shared float rescale[16], denom[16];
+
+void main() {
+#ifdef SELECTED
+    uint t0 = gl_WorkGroupID.x, kvh = gl_WorkGroupID.y, groupHeads = pc.heads / pc.kv_heads;
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, tid = gl_LocalInvocationID.x;
+    uint len = pc.pos + t0 + 1u, blocks = len / pc.cr, selected = min(blocks, pc.mask_words);
+    uint end = selected * pc.cr + len % pc.cr;
+#else
+    uint t0 = gl_WorkGroupID.x * 16u, h = gl_WorkGroupID.y;
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, tid = gl_LocalInvocationID.x;
+    uint kvh = h / (pc.heads / pc.kv_heads), end = pc.pos + t0 + 16u;
+#endif
+    for (uint i = tid; i < 16u * 32u; i += 128u) {
+#ifdef SELECTED
+        uint h = kvh * groupHeads + min(i / 32u, groupHeads - 1u);
+        uint qbase = (t0 * pc.heads + h) * 64u + (i % 32u) * 2u;
+#else
+        uint qbase = ((t0 + i / 32u) * pc.heads + h) * 64u + (i % 32u) * 2u;
+#endif
+        vec4 a = F4(pc.q).v[qbase] * pc.scale, b = F4(pc.q).v[qbase + 1u] * pc.scale;
+        queries[i] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+    }
+    float m[4], l[4];
+    C outmat[4];
+    [[unroll]] for (int i = 0; i < 4; ++i) { m[i] = -1e30; l[i] = 0.0; outmat[i] = C(0.0); }
+    barrier();
+#ifdef SELECTED
+    // All selected key tiles use the same 16 query fragments.
+    A queryTile[16];
+    [[unroll]] for (uint i = 0; i < 16u; ++i)
+        coopMatLoad(queryTile[i], queries, i * 2u, 32u, ROW);
+#endif
+    for (uint kb = 0; kb < end; kb += 64u) {
+#ifdef SELECTED
+        if (tid < 64u) {
+            uint index = min(kb + tid, end - 1u), block = index / pc.cr;
+            if (blocks > selected)
+                block = block < selected ? U32(pc.mask).v[t0 * pc.mask_words + block] : blocks;
+            physical[tid] = block * pc.cr + index % pc.cr;
+        }
+        barrier();
+        for (uint i = tid; i < 64u * 32u; i += 128u)
+            gathered[(i / 32u) * gatherStride + i % 32u] = U4(pc.k).v[(physical[i / 32u] * pc.kv_heads + kvh) * 32u + i % 32u];
+        barrier();
+#endif
+        uint key = kb + sg * 16u;
+        C scores = C(0.0);
+        if (key < end) {
+            [[unroll]] for (uint d = 0; d < 256u; d += 16u) {
+                B b;
+#ifdef SELECTED
+                coopMatLoad(b, gathered, sg * 16u * gatherStride + d / 8u, gatherStride, COL);
+                scores = coopMatMulAdd(queryTile[d / 16u], b, scores);
+#else
+                A a;
+                coopMatLoad(a, queries, d / 8u, 32u, ROW);
+                coopMatLoad(b, U4(pc.k).v, (key * pc.kv_heads + kvh) * 32u + d / 8u, pc.kv_heads * 32u, COL);
+                scores = coopMatMulAdd(a, b, scores);
+#endif
+            }
+        }
+        coopMatStore(scores, tile, sg * 16u, 64u, ROW);
+        barrier();
+        [[unroll]] for (uint i = 0; i < 4u; ++i) {
+            uint row = sg + 4u * i;
+#ifdef SELECTED
+            uint limit = end;
+#else
+            uint limit = pc.pos + t0 + row + 1u;
+#endif
+            uint j = kb + 2u * lane;
+            vec2 s = vec2(tile[row * 64u + 2u * lane], tile[row * 64u + 2u * lane + 1u]);
+            for (uint u = 0; u < 2u; ++u) {
+                uint kpos = j + u;
+                bool allowed = kpos < limit;
+#ifndef SELECTED
+                if (allowed && pc.cr != 0u) {
+                    uint block = kpos / pc.cr;
+                    if (block < limit / pc.cr)
+                        allowed = (U32(pc.mask).v[(t0 + row) * pc.mask_words + block / 32u] & (1u << (block % 32u))) != 0u;
+                }
+#endif
+                if (!allowed) s[u] = -1e30;
+            }
+            float mx = max(m[i], subgroupMax(max(s.x, s.y)));
+            float corr = exp(m[i] - mx);
+            vec2 p = vec2(s.x > -1e30 ? exp(s.x - mx) : 0.0, s.y > -1e30 ? exp(s.y - mx) : 0.0);
+            l[i] = l[i] * corr + subgroupAdd(p.x + p.y);
+            m[i] = mx;
+            if (lane == 0u) { rescale[row] = corr; denom[row] = l[i]; }
+            probs[row * 32u + lane] = packHalf2x16(p);
+        }
+        barrier();
+#ifdef SELECTED
+        for (uint i = tid; i < 64u * 32u; i += 128u)
+            gathered[(i / 32u) * gatherStride + i % 32u] = U4(pc.v).v[(physical[i / 32u] * pc.kv_heads + kvh) * 32u + i % 32u];
+        barrier();
+#endif
+        C factor;
+        coopMatLoad(factor, rescale, 0u, 0u, COL);
+        [[unroll]] for (uint j = 0; j < 4u; ++j) outmat[j] = outmat[j] * factor;
+        for (uint k = 0; k < 64u && kb + k < end; k += 16u) {
+            A p;
+            coopMatLoad(p, probs, k / 2u, 32u, ROW);
+            [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                B v;
+                uint d = (sg * 4u + j) * 16u;
+#ifdef SELECTED
+                coopMatLoad(v, gathered, k * gatherStride + d / 8u, gatherStride, ROW);
+#else
+                coopMatLoad(v, U4(pc.v).v, ((kb + k) * pc.kv_heads + kvh) * 32u + d / 8u, pc.kv_heads * 32u, ROW);
+#endif
+                outmat[j] = coopMatMulAdd(p, v, outmat[j]);
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint j = 0; j < 4u; ++j) {
+        coopMatStore(outmat[j], tile, sg * 16u, 64u, ROW);
+        barrier();
+        for (uint i = tid; i < 16u * 64u; i += 128u) {
+            uint row = i / 64u, d = (i % 64u) / 16u * 64u + j * 16u + i % 16u;
+#ifdef SELECTED
+            if (row >= groupHeads) continue;
+            uint base = (t0 * pc.heads + kvh * groupHeads + row) * 256u;
+#else
+            uint base = ((t0 + row) * pc.heads + h) * 256u;
+#endif
+            float gate = F32(pc.gate).v[base * 2u + 256u + d];
+            F32(pc.output_).v[base + d] = tile[i] / denom[row] * sigmoid(gate);
+        }
+        barrier();
+    }
+}

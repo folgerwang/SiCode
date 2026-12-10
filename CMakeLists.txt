@@ -43,6 +43,16 @@ if(QW_VULKAN)
         "matmul_fp8_expert|matmul_fp8.comp|-DEXPERT"
         "matmul_fp8_expert_swiglu|matmul_fp8.comp|-DEXPERT -DSWIGLU"
         "matmul_bf16|matmul_bf16.comp|"
+        "dense_tile_pack_q8|dense_tile_pack.comp|-DC_Q8"
+        "dense_tile_pack_f32|dense_tile_pack.comp|-DC_F32"
+        "dense_coop_tile_gemm|dense_tile_gemm.comp|"
+        "dn_prompt_prepare|dn_prompt_prepare.comp|"
+        "dn_prompt_recurrence|dn_prompt_recurrence.comp|"
+        "attention_coop_prefill|attention_prefill.comp|"
+        "qsa_coop_prepare|qsa_prepare.comp|"
+        "qsa_coop_scores|qsa_scores.comp|"
+        "qsa_coop_select|qsa_select.comp|"
+        "attention_coop_selected|attention_prefill.comp|-DSELECTED"
         "add_rmsnorm|add_rmsnorm.comp|"
         "conv1d|conv1d.comp|"
         "deltanet|deltanet.comp|"
@@ -70,6 +80,22 @@ if(QW_VULKAN)
         "q4_matmul_f32_swiglu|q4_matmul.comp|-DC_F32 -DSWIGLU"
         "q4_matmul_wide_q8|q4_matmul.comp|-DC_Q8 -DWIDE"
         "q4_matmul_wide_f32|q4_matmul.comp|-DC_F32 -DWIDE"
+        "attention_coop_selected_i8|attention_selected_i8.comp|"
+        "mmq_pack_routes|mmq_quant.comp|-DSCATTER"
+        "mmq_quant|mmq_quant.comp|"
+        "mmq_expert_q4k|mmq_expert.comp|-DC_Q4K"
+        "mmq_expert_q4k_swiglu|mmq_expert.comp|-DC_Q4K -DSWIGLU"
+        "mmq_expert_q4k_swiglu_packed|mmq_expert.comp|-DC_Q4K -DSWIGLU -DPACKED_INPUT"
+        "mmq_expert_q5k|mmq_expert.comp|-DC_Q5K"
+        "mmq_expert_q5k_swiglu|mmq_expert.comp|-DC_Q5K -DSWIGLU"
+        "mmq_expert_q5k_swiglu_packed|mmq_expert.comp|-DC_Q5K -DSWIGLU -DPACKED_INPUT"
+        "mmq_expert_q6k|mmq_expert.comp|-DC_Q6K"
+        "mmq_expert_q6k_swiglu|mmq_expert.comp|-DC_Q6K -DSWIGLU"
+        "mmq_expert_q6k_swiglu_packed|mmq_expert.comp|-DC_Q6K -DSWIGLU -DPACKED_INPUT"
+        "mmq_expert_q51|mmq_expert.comp|-DC_Q51"
+        "mmq_expert_q8|mmq_expert.comp|-DC_Q8"
+        "mmq_expert_q8_swiglu|mmq_expert.comp|-DC_Q8 -DSWIGLU"
+        "mmq_expert_q8_swiglu_packed|mmq_expert.comp|-DC_Q8 -DSWIGLU -DPACKED_INPUT"
         "q4_quant_x|q4_quant_x.comp|"
         "q4_matmul_dp4a|q4_matmul_dp4a.comp|"
         "q4_matmul_dp4a_swiglu|q4_matmul_dp4a.comp|-DSWIGLU"
@@ -125,6 +151,9 @@ if(QW_VULKAN)
         "moe_combine_set|moe_combine.comp|-DASSIGN"
         "q4_moe_combine_hc|q4_moe_combine_hc.comp|"
         "qk_norm_rope_kv16|qk_norm_rope.comp|-DKV16"
+        "qk_norm_rope_kv8|qk_norm_rope.comp|-DKV8"
+        "attention_kv8|attention.comp|-DKV8"
+        "attention_qsa_kv8|attention.comp|-DQSA -DKV8"
         "attention_kv16|attention.comp|-DKV16"
         "attention_qsa_kv16|attention.comp|-DQSA -DKV16")
     set(spv_files "")
@@ -178,5 +207,5 @@ if(QW_CUDA)
     else()
         target_compile_options(qwen PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
     endif()
-    target_link_libraries(qwen PRIVATE CUDA::cudart)
+    target_link_libraries(qwen PRIVATE CUDA::cudart CUDA::cublas)
 endif()

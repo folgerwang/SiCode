@@ -1,7 +1,29 @@
 #include "qwen4.h"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
+
+int q4_draft_token(const float* logits, int vocab) {
+    const int best = (int)(std::max_element(logits, logits + vocab) - logits);
+    const float mx = logits[best];
+    // Short float reductions let the compiler vectorize exp across the vocabulary.
+    // A 256-term sum of nonnegative floats has relative rounding error below 2e-5.
+    // Recheck a wider interval around the decision boundary in double precision.
+    double estimate = 0;
+    for (int start = 0; start < vocab;) {
+        const int end = start + std::min(256, vocab - start);
+        float block = 0;
+        for (int i = start; i < end; ++i) block += std::exp(logits[i] - mx);
+        estimate += block;
+        start = end;
+    }
+    if (estimate < 1.999) return best;
+    if (estimate > 2.001) return -1;
+    double sum = 0;
+    for (int i = 0; i < vocab; ++i) sum += std::exp((double)(logits[i] - mx));
+    return 1.0 / sum < 0.5 ? -1 : best;
+}
 
 Q4Config Q4Config::load(const Gguf& g) {
     const std::string arch = g.kv_str("general.architecture");

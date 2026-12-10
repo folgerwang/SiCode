@@ -1,0 +1,51 @@
+// Radix select on nonnegative float bits; ties are resolved by increasing block ID.
+#version 460
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t scores, ids; uint pos, cr, top, stride; } pc;
+shared uint histogram[256], threshold, rankLeft, aboveBase[256], equalBase[256];
+void main() {
+    uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint blocks = (pc.pos+t+1u)/pc.cr;
+    if (blocks <= pc.top) return; // attention uses chronological order for the dense prefix
+    U32 src = U32(pc.scores + uint64_t(t)*pc.stride*4u);
+    if (tid == 0u) { threshold = 0u; rankLeft = pc.top; }
+    barrier();
+    uint prefix = 0u;
+    for (int shift=24; shift>=0; shift-=8) {
+        histogram[tid] = 0u;
+        barrier();
+        for (uint b=tid; b<blocks; b+=256u) {
+            uint s = src.v[b];
+            if ((s & prefix) == threshold) atomicAdd(histogram[(s >> shift) & 255u], 1u);
+        }
+        barrier();
+        if (tid == 0u) {
+            for (int bucket=255; bucket>=0; --bucket) {
+                if (rankLeft <= histogram[bucket]) { threshold |= uint(bucket) << shift; break; }
+                rankLeft -= histogram[bucket];
+            }
+        }
+        prefix |= 255u << shift;
+        barrier();
+    }
+    uint width = (blocks+255u)/256u, first=tid*width, last=min(first+width,blocks);
+    uint higher=0u, equal=0u;
+    for (uint b=first;b<last;++b) {
+        uint s = src.v[b]; higher += uint(s>threshold); equal += uint(s==threshold);
+    }
+    aboveBase[tid]=higher; equalBase[tid]=equal;
+    barrier();
+    if (tid==0u) {
+        uint a=0u,e=0u;
+        for (uint i=0u;i<256u;++i) {
+            uint na=aboveBase[i],ne=equalBase[i]; aboveBase[i]=a; equalBase[i]=e; a+=na; e+=ne;
+        }
+    }
+    barrier();
+    uint before=equalBase[tid], dst=t*pc.top+aboveBase[tid]+min(before,rankLeft);
+    for (uint b=first;b<last;++b) {
+        uint s=src.v[b];
+        if (s>threshold || (s==threshold && before++ < rankLeft)) U32W(pc.ids).v[dst++]=b;
+    }
+}

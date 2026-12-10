@@ -1,0 +1,64 @@
+#version 460
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t w, x, y;
+    uint rows, cols, n;
+} pc;
+#define A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+shared float tail[4 * 256];
+const uint width = 128u, fragments = 4u;
+shared uvec4 weights[512], inputs[512]; // eight 16-row panels of two K fragments
+void main() {
+    uint sg = gl_SubgroupID, tid = gl_LocalInvocationID.x;
+    // Process nearby output tiles in row bands so both operands can stay in L2.
+    uint id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint bandSize = 8u * gl_NumWorkGroups.y;
+    uint firstRow = (id / bandSize) * 8u, inBand = id % bandSize;
+    uint bandRows = min(8u, gl_NumWorkGroups.x - firstRow);
+    uint rowBase = (firstRow + inBand % bandRows) * width, tokenBase = inBand / bandRows * width;
+    uint r = rowBase + (sg % 2u) * 64u, t = tokenBase + (sg / 2u) * 64u;
+    uint lastR = pc.rows / 16u - 1u, lastT = (pc.n - 1u) / 16u, tiles = pc.cols / 16u;
+    C acc[4][4];
+    [[unroll]] for (uint i = 0; i < fragments; ++i)
+        [[unroll]] for (uint j = 0; j < fragments; ++j) acc[i][j] = C(0.0);
+    for (uint k = 0; k < tiles; k += 2u) {
+        for (uint at = tid; at < 512u; at += 128u) {
+            uint panel = at / 64u, inPanel = at % 64u;
+            uint w = min(rowBase / 16u + panel, lastR) * tiles;
+            uint x = min(tokenBase / 16u + panel, lastT) * tiles;
+            weights[at] = U4(pc.w).v[(w + k) * 32u + inPanel];
+            inputs[at] = U4(pc.x).v[(x + k) * 32u + inPanel];
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0; kk < 2u; ++kk) {
+            A a[4]; B b[4];
+            [[unroll]] for (uint i = 0; i < fragments; ++i) {
+                coopMatLoad(a[i], weights, ((sg % 2u * fragments + i) * 2u + kk) * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b[i], inputs, ((sg / 2u * fragments + i) * 2u + kk) * 32u, 2u, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint i = 0; i < fragments; ++i)
+                [[unroll]] for (uint j = 0; j < fragments; ++j) acc[i][j] = coopMatMulAdd(a[i], b[j], acc[i][j]);
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0; i < fragments; ++i) [[unroll]] for (uint j = 0; j < fragments; ++j) {
+        uint row = r + 16u * i, token = t + 16u * j;
+        if (row >= pc.rows || token >= pc.n) continue;
+        uint dst = token * pc.rows + row;
+        if (token + 16u <= pc.n) {
+            coopMatStore(acc[i][j], F32(pc.y).v, dst, pc.rows, gl_CooperativeMatrixLayoutColumnMajor);
+        } else {
+            coopMatStore(acc[i][j], tail, sg * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            subgroupMemoryBarrierShared(); subgroupBarrier();
+            for (uint n = gl_SubgroupInvocationID; n < (pc.n - token) * 16u; n += 32u)
+                F32(pc.y).v[dst + (n / 16u) * pc.rows + n % 16u] = tail[sg * 256u + n];
+            subgroupMemoryBarrierShared(); subgroupBarrier();
+        }
+    }
+}

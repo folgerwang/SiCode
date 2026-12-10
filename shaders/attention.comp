@@ -6,6 +6,9 @@
 // incomplete tail block (keys from (len / cr) * cr on).
 #version 460
 #include "common.glsl"
+#ifdef KV8
+#include "kv8_layout.glsl"
+#endif
 
 layout(local_size_x = 256) in;
 #define D 256
@@ -41,7 +44,15 @@ void main() {
         const uint blk = j / pc.cr;
         if (j < tail && (mask.v[blk >> 5] & (1u << (blk & 31u))) == 0u) continue;
 #endif
-#ifdef KV16
+#ifdef KV8
+        uint row = j * pc.n_kv + kvh, at = kv8Codes(row) / 2u + lane;
+        uint sc = kv8Scales(row) + lane / 16u, halfIndex = (lane / 8u) % 2u;
+        float ks = 127.0 * unpackHalf2x16(U32(pc.kcache).v[sc])[halfIndex];
+        float vs = 127.0 * unpackHalf2x16(U32(pc.vcache).v[sc])[halfIndex];
+        uvec2 kw = U2(pc.kcache).v[at], vw = U2(pc.vcache).v[at];
+        vec4 ka = unpackSnorm4x8(kw.x)*ks, kb = unpackSnorm4x8(kw.y)*ks;
+        vec4 va = unpackSnorm4x8(vw.x)*vs, vb = unpackSnorm4x8(vw.y)*vs;
+#elif defined(KV16)
         const uint64_t off = uint64_t(j * pc.n_kv + kvh) * (D * 2u);
         const uvec4 kw = U4(pc.kcache + off).v[lane], vw = U4(pc.vcache + off).v[lane];
         const vec4 ka = vec4(unpackHalf2x16(kw.x), unpackHalf2x16(kw.y)), kb = vec4(unpackHalf2x16(kw.z), unpackHalf2x16(kw.w));

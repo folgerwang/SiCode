@@ -9,10 +9,16 @@ rng = np.random.default_rng(1234)
 H, LAYERS, VOCAB = 512, 4, 512
 HEADS, KV, HD = 2, 1, 256
 IDX_H, IDX_D, BUDGET, CR = 2, 128, 16, 4          # QSA selects once more than 4 blocks (16 tokens) exist
+if "--sparse-prompt" in sys.argv[2:]:
+    H, HEADS, IDX_H, BUDGET = 768, 4, 4, 128
 KH, VH, SD, CK = 2, 4, 128, 4                    # deltanet: key heads, value heads, state size, conv kernel
 E, TOPK, FF = 16, 4, 128
+if "--mmq" in sys.argv[2:]:
+    # Compare arithmetic on a fixed set of experts and attention blocks.
+    # Sparse top-k decisions around ties can amplify activation rounding.
+    TOPK, BUDGET, FF = E, 2048, 256
 HC, RANK = 4, 64
-NGRAM, PER_GRAM, PLE_K, PLE_DIM = 3, 2, 4, 128
+NGRAM, PER_GRAM, PLE_K, PLE_DIM = 3, 2, 4, H // 4
 PLE_SIZES = [1009, 1013, 1019, 1021]
 EOS, IM_END = 256, 258
 KEY, VAL = KH * SD, VH * SD
@@ -20,7 +26,10 @@ CONV = 2 * KEY + VAL
 # expert quantization per layer (gate/up, down): covers every codec and several slot sizes
 EXPERT_Q = [("Q4_K", "Q5_1"), ("Q5_K", "Q8_0"), ("Q4_K", "Q8_0"), ("Q4_K", "Q5_1")]
 
-TYPES = {"F32": 0, "Q5_1": 7, "Q8_0": 8, "Q4_K": 12, "Q5_K": 13, "IQ4_NL": 20, "BF16": 30}
+if "--mmq" in sys.argv[2:]:
+    EXPERT_Q = [("Q4_K", "Q5_1"), ("Q5_K", "Q8_0"), ("Q8_0", "Q6_K"), ("Q6_K", "Q4_K")]
+
+TYPES = {"Q6_K": 14, "F32": 0, "Q5_1": 7, "Q8_0": 8, "Q4_K": 12, "Q5_K": 13, "IQ4_NL": 20, "BF16": 30}
 
 def f16(a):
     return np.asarray(a, dtype=np.float16).view(np.uint8)
@@ -61,6 +70,11 @@ def blocks(kind, n):
         s = d * 0.05 / (9 * 31.5)
         out[:, 0:2] = f16(s).reshape(ns, 2)
         out[:, 2:4] = f16(15.5 * s).reshape(ns, 2)
+        return out.tobytes()
+    if kind == "Q6_K":
+        # Native layout: 128 bytes of low bits, 64 high, 16 signed scales, fp16 d.
+        out = rng.integers(0, 256, (n // 256, 210), dtype=np.uint8)
+        out[:, 208:] = f16(rng.uniform(1e-5, 4e-5, n // 256)).reshape(-1, 2)
         return out.tobytes()
     raise ValueError(kind)
 

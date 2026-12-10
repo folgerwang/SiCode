@@ -1,0 +1,39 @@
+#version 460
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_shuffle : require
+// One subgroup quantizes 32 values. The scaled sum accounts for the additive
+// offset in Q4_K, Q5_K and Q5_1 without an extra dot product.
+#include "mmq_quant.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t x, codes, meta;
+    uint blocks;
+#ifdef SCATTER
+    uint cols, top;
+    uint64_t routes;
+#endif
+}
+pc;
+void main() {
+    uint b = gl_WorkGroupID.x * 8u + gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    b += gl_WorkGroupID.y * gl_NumWorkGroups.x * 8u;
+    if (b >= pc.blocks)
+        return;
+    float scale, scaledSum;
+    uint word = quantWord(F32(pc.x).v[b * 32u + lane], scale, scaledSum);
+#ifdef SCATTER
+    uint blocksPerRow = pc.cols / 32u, token = b / blocksPerRow, k = b % blocksPerRow;
+    for (uint route = 0; route < pc.top; ++route) {
+        uint row = U32(pc.routes).v[token * pc.top + route];
+        uint dst = row * blocksPerRow + k;
+#else
+    {
+        uint dst = b;
+#endif
+        if ((lane & 3u) == 0u) U32W(pc.codes).v[dst * 8u + lane / 4u] = word;
+        if (lane == 0u) {
+            F32(pc.meta).v[dst * 2u] = scale;
+            F32(pc.meta).v[dst * 2u + 1u] = scaledSum;
+        }
+    }
+}

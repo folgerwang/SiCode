@@ -130,6 +130,37 @@ expert a second time in host memory in the layout the card reads. The hottest mi
 copied to the card inside that layer and run there, and a long prompt's experts are streamed without repacking.
 `QW_ARENA=0` turns this off.
 
+For Flash-Next prompt processing, both GPU backends use cached GPU experts plus CPU misses below 1,024 input tokens.
+Longer inputs stream experts to the GPU. With the host expert arena, Vulkan uses 8,192-token chunks and finishes in
+one pass when up to 12,288 tokens remain. CUDA tries up to 32,768 tokens per chunk. Both reduce the chunk if its
+buffers exceed the memory budget. Set `QW_STREAM_MIN` to change the streaming threshold or `QW_STREAM_CHUNK` to
+set a fixed upper limit for testing. `QW_PROFILE=1` reports each streamed chunk's actual token count.
+
+On compatible GPUs, chunks of at least 512 tokens use tiled DeltaNet projections and recurrence. For chunks of
+at least 2,048 tokens that exceed the sparse attention budget, Vulkan selects attention blocks on the GPU.
+CUDA uses CPU block selection by default. Set `QW_SPARSE_PROMPT=1` to enable GPU selection on CUDA or
+`QW_SPARSE_PROMPT=0` to use CPU selection on Vulkan. Reduced-precision projections can change block choices
+and logits. CUDA builds require the CUDA toolkit's cuBLAS runtime.
+
+Set `QW_MMQ=1` to try integer matrix multiplication for streamed prompt experts. It supports Q4_K, Q5_K,
+Q6_K, Q5_1 and Q8_0 expert weights. CUDA requires an SM 8.0 or newer GPU and kernel image. Vulkan requires a
+32-lane subgroup with signed INT8 16×16×32 cooperative matrices, INT32 accumulation and 38 KiB of shared
+memory. The backend reports whether it can use MMQ at startup. `QW_GPU_PROFILE=1` shows the executed
+`mmq_expert_*` shaders on Vulkan or the MMQ product count on CUDA. `QW_MMQ=0` selects the default kernels.
+Run `python tests/check_mmq.py cuda` or `python tests/check_mmq.py vulkan` to compare the two paths.
+
+On Vulkan, `QW_ATTN_I8=1` stores keys and values as signed bytes with an FP16 scale per 64 features.
+For a 256-feature head, one key and its value use 528 bytes together, compared with 1,024 bytes in FP16.
+Long sparse prompts use INT8 cooperative matrices for attention scores and the weighted values. Decode
+reads the same cache. This option requires the signed 16×16×32 matrix shape and 48 KiB of workgroup
+memory. The startup log reports availability. Quantizing the cache can change the generated text.
+
+With `QW_MMQ=1`, setting `QW_MMQ_PACK=1` quantizes each input block once and scatters it into the
+selected experts' rows. The fused gate/up shader writes quantized SwiGLU output directly for the down
+projection. This path uses existing scratch storage when all routed rows are on the GPU.
+Both options default to off. `QW_GPU_PROFILE=1` reports `attention_coop_selected_i8`, `mmq_pack_routes`
+and the `_swiglu_packed` products when those paths run.
+
 `--backend cuda` selects the CUDA backend (build with `-DQW_CUDA=ON`); it does the same work as the Vulkan one and is
 currently slower in generation.
 

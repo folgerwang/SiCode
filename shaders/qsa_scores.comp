@@ -1,0 +1,42 @@
+// Four query heads share each pooled block. Accumulate three half products
+// to keep near-tied block scores close to the FP32 indexer.
+#version 460
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t queries, keys, scores;
+    uint pos, n, cr, stride;
+} pc;
+#define A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+shared float tile[4 * 256];
+void main() {
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint t0 = gl_WorkGroupID.y * 16u + sg * 4u, b0 = gl_WorkGroupID.x * 16u;
+    if (t0 >= pc.n || b0 >= (pc.pos + min(t0 + 4u, pc.n)) / pc.cr) return;
+    C dot = C(0.0);
+    for (uint d = 0u; d < 128u; d += 16u) {
+        A q, qlo; B k, klo;
+        uint qi = t0 * 4u * 32u + d/8u, ki = b0 * 32u + d/8u;
+        coopMatLoad(q, U4(pc.queries).v, qi, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(qlo, U4(pc.queries).v, qi+16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(k, U4(pc.keys).v, ki, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(klo, U4(pc.keys).v, ki+16u, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+        dot = coopMatMulAdd(q, k, dot);
+        dot = coopMatMulAdd(qlo, k, dot);
+        dot = coopMatMulAdd(q, klo, dot);
+    }
+    uint off = sg*256u;
+    coopMatStore(dot, tile, off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared(); subgroupBarrier();
+    for (uint i = lane; i < 64u; i += 32u) {
+        uint t = t0 + i/16u, b = b0 + i%16u, j = off + (i/16u)*64u + i%16u;
+        if (t < pc.n && b < (pc.pos + t + 1u)/pc.cr)
+            F32(pc.scores).v[t*pc.stride+b] = max(tile[j],0.0) + max(tile[j+16],0.0)
+                                               + max(tile[j+32],0.0) + max(tile[j+48],0.0);
+    }
+}

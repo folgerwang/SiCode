@@ -14,8 +14,12 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared float sh[D];
-#ifdef KV16
+#if defined(KV16) || defined(KV8)
 shared float sk[D];
+#endif
+#ifdef KV8
+#include "kv8_layout.glsl"
+shared vec2 peak32[8];
 #endif
 shared float red[8];
 
@@ -40,7 +44,33 @@ void main() {
         const float c = rp.v[2u * i], s = rp.v[2u * i + 1u];
         y = d < half_ ? sh[d] * c - sh[d + half_] * s : sh[d] * c + sh[i] * s;
     }
-#ifdef KV16
+#ifdef KV8
+    if (is_q) {
+        F32(pc.q_out).v[(t * pc.n_heads + h) * D + d] = y;
+    } else {
+        const uint sg = gl_SubgroupID, row = p * pc.n_kv + h;
+        const uint vi = (t * pc.n_kv + h) * D + d;
+        float v = F32(pc.v).v[vi];
+        sk[d] = y;
+        vec2 peak = subgroupMax(abs(vec2(y, v)));
+        if (gl_SubgroupInvocationID == 0u) peak32[sg] = peak;
+        barrier();
+        peak = max(peak32[sg & ~1u], peak32[sg | 1u]);
+        if (d % 4u == 0u) {
+            vec4 k4 = vec4(sk[d], sk[d+1u], sk[d+2u], sk[d+3u]);
+            vec4 v4 = F4(pc.v).v[vi / 4u];
+            uint at = kv8Codes(row) + d / 4u;
+            U32W(pc.kcache).v[at] = packSnorm4x8(peak.x > 0.0 ? k4 / peak.x : vec4(0));
+            U32W(pc.vcache).v[at] = packSnorm4x8(peak.y > 0.0 ? v4 / peak.y : vec4(0));
+        }
+        if (d % 128u == 0u) {
+            vec2 next = max(peak32[sg + 2u], peak32[sg + 3u]);
+            uint at = kv8Scales(row) + d / 128u;
+            U32W(pc.kcache).v[at] = packHalf2x16(vec2(peak.x, next.x) / 127.0);
+            U32W(pc.vcache).v[at] = packHalf2x16(vec2(peak.y, next.y) / 127.0);
+        }
+    }
+#elif defined(KV16)
     sk[d] = y;
     barrier();
     if (is_q) {

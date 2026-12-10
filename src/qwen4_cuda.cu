@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
+#include <cublas_v2.h>
 
 #include <algorithm>
 #include <atomic>
@@ -42,7 +43,7 @@ uint64_t qw_available_ram();                            // vram_query.cpp: physi
 
 namespace {
 
-constexpr int NMAX = 8192;          // max tokens per forward chunk (streamed experts, see qwen4_vk.cpp)
+constexpr int NMAX = 32768;         // max tokens per forward chunk (streamed experts, see qwen4_vk.cpp)
 constexpr int NSMALL = 1024;        // max tokens per chunk when the CPU computes the uncached experts
 constexpr int STREAM_MIN = 1024;    // prompts from this many tokens are read with streamed experts
 constexpr int NT = 8;
@@ -56,7 +57,6 @@ constexpr int KV_START = 16384;
 constexpr size_t VRAM_MARGIN = 2048ull << 20;
 constexpr size_t CHUNK = 1ull << 30;
 constexpr size_t STAGING = 256ull << 20;
-constexpr float DRAFT_P_MIN = 0.5f;
 
 enum class Codec { Q8, F32, Q51, Q4K, Q5K, Q6K };
 
@@ -1361,6 +1361,21 @@ size_t expert_part_bytes(const gq::GMat& m) {
     return align256(m.nbytes());
 }
 
+#include "qwen4_cuda_prompt.cuh"
+#include "qwen4_cuda_mmq.cuh"
+
+void check_blas(cublasStatus_t status) {
+    if (status != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("cuBLAS call failed with status " + std::to_string((int)status));
+}
+bool enabled(const char* variable, bool fallback) {
+    const char* value = std::getenv(variable);
+    return value ? std::atoi(value) != 0 : fallback;
+}
+struct QsaUpdate {
+    int layer;
+    bool projected = false;
+};
 struct CM {
     uint64_t w = 0, s = 0;
     int rows = 0, cols = 0;
@@ -1374,6 +1389,8 @@ struct CHc {
 
 struct CLayer {
     CHc hc_attn, hc_ffn;
+    CM index_q, index_k;
+    uint64_t index_q_norm = 0, index_k_norm = 0;
     CM q, k, v, o;
     uint64_t qn = 0, kn = 0;
     CM qkv, z, out, alpha, beta;
@@ -1441,6 +1458,23 @@ public:
         CUDA_CHECK(cudaEventCreateWithFlags(&fill_done_, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&chain_done_, cudaEventDisableTiming));
 
+        if (enabled("QW_MMQ", false)) {
+            if (prop.major >= 8) {
+                cudaFuncAttributes attr{};
+                CUDA_CHECK(cudaFuncGetAttributes(&attr, mmq_expert<Codec::Q4K, true>));
+                use_mmq_ = attr.ptxVersion >= 80;
+            }
+            std::fprintf(stderr, "[cuda] streamed expert MMQ: %s\n",
+                         use_mmq_ ? "enabled (16x8x32 INT8)" : "unavailable on this device or kernel image");
+        }
+        prompt_fast_ = enabled("QW_CUDA_PROMPT", true) && prop.major >= 8;
+        project_qsa_ = prompt_fast_ && enabled("QW_PROJECT_QSA", false);
+        // GPU sparse selection trades some lower-ranked logit fidelity for prompt throughput.
+        sparse_ = prompt_fast_ && enabled("QW_SPARSE_PROMPT", false) && prop.sharedMemPerBlock >= 48 * 1024;
+        if (prompt_fast_) {
+            check_blas(cublasCreate(&blas_));
+            check_blas(cublasSetStream(blas_, stream_));
+        }
         use_dp4a_ = std::getenv("QW_DP4A") != nullptr;
         use_graph_ = std::getenv("QW_GRAPH") != nullptr;
         if (const char* ev = std::getenv("QW_PROFILE")) sync_head_ = std::atoi(ev) == 2;
@@ -1463,11 +1497,16 @@ public:
         if (const char* ev = std::getenv("QW_STREAM_CHUNK")) stream_chunk_ = std::max(1, std::min(NMAX, std::atoi(ev)));
         if (const char* ev = std::getenv("QW_STREAM_THREADS")) stream_threads_ = std::max(1, std::atoi(ev));
         build_arena();
+        if (!stream_chunk_ && xarena_.empty()) stream_chunk_ = 8192;
         reset();
         warm_experts();
     }
 
     ~Qwen4Cuda() override {
+        if (std::getenv("QW_GPU_PROFILE"))
+            std::fprintf(stderr, "[cuda] MMQ expert products %llu\n", (unsigned long long)mmq_products_);
+        if (std::getenv("QW_GPU_PROFILE"))
+            std::fprintf(stderr, "[cuda] sparse attention batches %llu\n", (unsigned long long)sparse_batches_);
         if (filling_) fills_landed();  // the repack threads write into the staging buffer
         if (stream_thread_.joinable()) { stream_synced(INT_MAX); stream_thread_.join(); }
         cudaDeviceSynchronize();
@@ -1502,6 +1541,7 @@ public:
         if (route_done_) cudaEventDestroy(route_done_);
         if (fill_done_) cudaEventDestroy(fill_done_);
         if (chain_done_) cudaEventDestroy(chain_done_);
+        if (blas_) cublasDestroy(blas_);
         if (stream_) cudaStreamDestroy(stream_);
         if (copy_stream_) cudaStreamDestroy(copy_stream_);
     }
@@ -1583,20 +1623,32 @@ public:
 
     void forward(const int* tokens, int n, float* logits) override {
         check_tokens(tokens, n);
+        // Reserve the growing K/V cache before lending the remaining VRAM to a streamed prompt.
+        const int kv_needed = pos_ + n + (draft_ && pos_ + n < max_ctx_);
+        if (kv_needed > kv_cap_) {
+            if (filling_) fills_landed();
+            ensure_kv(kv_needed);
+        }
         for (int done = 0; done < n;) {
             const int rem = n - done, p0 = pos_;
             bool stream = stream_min_ > 0 && rem >= stream_min_;
-            int m = std::min(stream ? stream_chunk_ : NSMALL, rem);
+            const int limit = stream_chunk_ ? stream_chunk_ : NMAX;
+            int m = std::min(stream ? limit : NSMALL, rem);
             if (stream) {  // the largest chunk whose buffers the expert cache can lend
+                // Untiled experts use one Y workgroup per NT rows, rounded up per expert.
+                if (c_.moe_inter % 64 && c_.top_k > 0)
+                    m = std::min(m, (65535 - c_.n_experts) * NT / c_.top_k);
                 int cap = (m + NSMALL - 1) / NSMALL * NSMALL;
                 while (cap >= NSMALL && !stream_prepare(cap)) cap -= NSMALL;
                 stream = cap >= NSMALL;
-                m = std::min(stream ? cap : NSMALL, rem);
+                m = stream ? std::min(m, cap) : std::min(rem, NSMALL);
             }
+            if (stream && std::getenv("QW_PROFILE"))
+                std::fprintf(stderr, "[cuda] streamed prompt chunk: %d tokens at position %d\n", m, p0);
             forward_chunk(tokens + done, m, done + m == n ? logits : nullptr, false, stream);
             if (draft_)  // keep the draft block's KV cache in step
                 for (int o = 0; o < m; o += NSMALL)
-                    mtp_run(tokens + done + o, std::min(NSMALL, m - o), p0 + o, nullptr, true, true, o);
+                    mtp_run(tokens + done + o, std::min(NSMALL, m - o), p0 + o, nullptr, true, true, o, stream);
             done += m;
         }
         if (sreg_[0] || sreg_[1] || acts_cap_ > NSMALL) stream_give_back();
@@ -1610,11 +1662,8 @@ public:
         mlogits_.resize(c_.vocab);
         for (int k = 0; k < n; k++) {
             mtp_run(&token, 1, pos_ + k, mlogits_.data(), k == 0, false);
-            const int best = (int)(std::max_element(mlogits_.begin(), mlogits_.end()) - mlogits_.begin());
-            const float mx = mlogits_[best];
-            double sum = 0;
-            for (float v : mlogits_) sum += std::exp((double)(v - mx));
-            if (1.0 / sum < DRAFT_P_MIN) break;
+            const int best = q4_draft_token(mlogits_.data(), c_.vocab);
+            if (best < 0) break;
             out[cnt++] = token = best;
         }
         return cnt;
@@ -1680,11 +1729,21 @@ private:
         cudaFree(p);
     }
 
-    uint8_t* host_alloc(size_t sz) {
+    uint8_t* host_alloc(size_t sz, bool may_fail = false) {
         void* p = nullptr;
-        CUDA_CHECK(cudaMallocHost(&p, sz));
+        const cudaError_t err = cudaMallocHost(&p, sz);
+        if (may_fail && err == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        CUDA_CHECK(err);
         host_bufs_.push_back(p);
         return reinterpret_cast<uint8_t*>(p);
+    }
+
+    void host_free(uint8_t* p) {
+        CUDA_CHECK(cudaFreeHost(p));
+        host_bufs_.erase(std::find(host_bufs_.begin(), host_bufs_.end(), p));
     }
 
     size_t allocated_device() const { return arena_.allocated() + dev_alloc_bytes_; }
@@ -1779,6 +1838,15 @@ private:
             g.hc_ffn = up_hc(W.hc_ffn);
             if (W.full_attn) {
                 slot_.push_back(nf++);
+                if ((sparse_ || project_qsa_) && W.compress > 0 && qsa_.needs_select(l, 0, max_ctx_) &&
+                    c_.idx_dim == 128 && c_.idx_heads == 4 && c_.rope_dim <= 128 && c_.n_heads / c_.n_kv_heads <= 16 &&
+                    c_.hidden >= 640 && c_.n_kv_heads * c_.head_dim >= c_.idx_dim &&
+                    c_.n_heads * c_.head_dim * 2 >= 512 && c_.n_heads % c_.n_kv_heads == 0) {
+                    g.index_q = up_dense(W.idx_q);
+                    g.index_k = up_dense(W.idx_k);
+                    g.index_q_norm = up_f32(W.idx_q_norm);
+                    g.index_k_norm = up_f32(W.idx_k_norm);
+                }
                 g.q = up_dense(W.q); g.k = up_dense(W.k); g.v = up_dense(W.v); g.o = up_dense(W.o);
                 g.qn = up_norm_minus1(W.q_norm);
                 g.kn = up_norm_minus1(W.k_norm);
@@ -1823,7 +1891,6 @@ private:
         const int H = c_.hidden, HC = c_.hc_dim(), TK = c_.top_k;
         const int n_lin = (int)std::count(c_.is_full_attn.begin(), c_.is_full_attn.end(), false);
         const int n_full = (int)L_.size() - n_lin;
-        const int n_qsa = (int)std::count_if(qsa_slot_.begin(), qsa_slot_.end(), [](int s) { return s >= 0; });
         ple_hist_ = c_.ple_ngram > 0 ? (c_.ple_kernel - 1) * c_.ple_ngram : 0;
         int max_blocks = 1;
         for (size_t l = 0; l < L_.size(); l++)
@@ -1831,6 +1898,7 @@ private:
         mask_words_ = (max_blocks + 31) / 32;
         toks_.assign(max_ctx_, 0);
 
+        if (!grow_prompt_buffers(NSMALL)) throw std::runtime_error("out of host memory for prompt buffers");
         alloc_acts(NSMALL);
         logits_ = arena_.alloc((size_t)c_.vocab * 4 * (draft_ + 1));
 
@@ -1841,7 +1909,7 @@ private:
         d_attn_params_ = arena_.alloc(sizeof(AttnDynParams));
         h_attn_params_ = reinterpret_cast<AttnDynParams*>(host_alloc(sizeof(AttnDynParams)));
 
-        const size_t ne = (size_t)NMAX * TK;
+        const size_t ne = (size_t)std::min(NMAX, max_ctx_) * TK;
         htab_toks_ = align256(ne * sizeof(ExpertEntry));
         htab_comb_ = align256(htab_toks_ + ne * 4);
         dtab_ = arena_.alloc(htab_comb_ + ne * 8);
@@ -1871,15 +1939,9 @@ private:
             conv_snap_ = dev_alloc(conv_state_sz_ * draft_);
             rec_snap_ = dev_alloc(rec_state_sz_ * draft_);
         }
-        hx_ = host_alloc((size_t)NMAX * HC * 4);
-        hemb_ = host_alloc((size_t)NMAX * H * 4);
-        hsel_ = host_alloc((size_t)NMAX * TK * 4);
-        hxn_ = host_alloc((size_t)NMAX * H * 4);
         hcy_ = host_alloc((size_t)NSMALL * TK * H * 2);
         htab_ = host_alloc(htab_comb_ + ne * 4);
         hlog_ = host_alloc((size_t)c_.vocab * 4 * (draft_ + 1));
-        hqsa_ = host_alloc(std::max<size_t>((size_t)n_qsa * NMAX * H * 4, 256));
-        hmask_ = host_alloc((size_t)NMAX * mask_words_ * 4);
         staging_ = host_alloc(STAGING);
     }
 
@@ -1896,25 +1958,11 @@ private:
         };
         auto act = [&](size_t floats) { return bytes(floats * 4); };
         x_ = act(n * HC);
-        xnorm_ = act(n * HC);
-        gate_ = act(n * HC);
-        lo_ = act(n * c_.hc_rank);
         inj_ = act(n * c_.hc * c_.hc);  // room for the per-stream parts of the fused step
         inj2_ = act(n * c_.hc * c_.hc);
         inj_cur_ = inj_;
         xn_ = act(n * H);
         mix_ = act(n * H);
-        qkv_ = act(n * c_.conv_dim());
-        z_ = act(n * c_.lin_value_dim());
-        a_ = act(n * c_.lin_v_heads);
-        b_ = act(n * c_.lin_v_heads);
-        core_ = act(n * c_.lin_value_dim());
-        qg_ = act(n * c_.n_heads * c_.head_dim * 2);
-        kb_ = act(n * c_.n_kv_heads * c_.head_dim);
-        vb_ = act(n * c_.n_kv_heads * c_.head_dim);
-        qo_ = act(n * c_.n_heads * c_.head_dim);
-        att_ = act(n * c_.n_heads * c_.head_dim);
-        part_ = act(std::max<size_t>(ATT_PART_MAX, n) * c_.n_heads * (c_.head_dim + 2));
         sact_ = act(n * c_.shared_inter);
         sy_ = act(n * H);
         sgate_ = act(n);
@@ -1933,15 +1981,79 @@ private:
             men_ = act(sm * H);
             memb_ = act(sm * H);
         }
+        if (ple_hist_) emb_ = act(n * H);
+
+        // These stages run in order on the compute queue. Only their outputs above
+        // survive into the next stage, so their temporary buffers share one range.
+        const auto scratch = off;
+        xnorm_ = act(n * HC);
+        gate_ = act(n * HC);
+        lo_ = act(n * c_.hc_rank);
+        auto end = off;
+        off = scratch;
+        qkv_ = act(n * c_.conv_dim());
+        z_ = act(n * c_.lin_value_dim());
+        a_ = act(n * c_.lin_v_heads);
+        b_ = act(n * c_.lin_v_heads);
+        core_ = act(n * c_.lin_value_dim());
+        end = std::max(end, off);
+        off = scratch;
+        qg_ = act(n * c_.n_heads * c_.head_dim * 2);
+        kb_ = act(n * c_.n_kv_heads * c_.head_dim);
+        vb_ = act(n * c_.n_kv_heads * c_.head_dim);
+        qo_ = act(n * c_.n_heads * c_.head_dim);
+        att_ = act(n * c_.n_heads * c_.head_dim);
+        part_ = act(std::max<size_t>(ATT_PART_MAX, n) * c_.n_heads * (c_.head_dim + 2));
+        end = std::max(end, off);
+        off = scratch;
         if (ple_hist_) {
-            emb_ = act(n * H);
             pkey_ = act(n * HC);
             pval_ = act(n * H);
             pgated_ = act(n * HC);
             ppad_ = act((n + ple_hist_) * HC);
         }
-        return off;
+        if (use_mmq_) {
+            end = std::max(end, off);
+            off = scratch;
+            // During MoE the attention, DeltaNet and PLE temporaries are idle.
+            const size_t values = n * std::max(H, TK * c_.moe_inter);
+            mmq_codes_ = bytes(values);
+            mmq_meta_ = bytes(values / 32 * 2 * sizeof(float));
+        }
+        return std::max(end, off);
     }
+    // Keep the old mappings until the larger set fits. A failed probe can retry a smaller chunk.
+    bool grow_prompt_buffers(int cap) {
+        if (cap <= host_cap_) return true;
+        const size_t rows = cap, H = c_.hidden;
+        const size_t n_qsa = std::count_if(qsa_slot_.begin(), qsa_slot_.end(), [](int s) { return s >= 0; });
+        struct Buffer {
+            uint8_t** slot;
+            size_t bytes;
+            uint8_t* next = nullptr;
+        } buffers[] = {
+            {&hx_, rows * c_.hc_dim() * 4},
+            {&hemb_, rows * H * 4},
+            {&hsel_, rows * c_.top_k * 4},
+            {&hxn_, std::min<size_t>(rows, NSMALL) * H * 4},
+            {&hqsa_, std::max<size_t>(n_qsa * rows * H * 4, 256)},
+            {&hmask_, rows * mask_words_ * 4},
+        };
+        for (auto& b : buffers) {
+            b.next = host_alloc(b.bytes, true);
+            if (!b.next) {
+                for (auto& tmp : buffers) if (tmp.next) host_free(tmp.next);
+                return false;
+            }
+        }
+        for (auto& b : buffers) {
+            if (*b.slot) host_free(*b.slot);
+            *b.slot = b.next;
+        }
+        host_cap_ = cap;
+        return true;
+    }
+
     // (Re)allocates the activations; the device must be idle, and their contents are lost. The VRAM comes out
     // of the expert cache when the card has none left. Captured graphs hold the old addresses.
     void alloc_acts(int cap) {
@@ -2023,7 +2135,7 @@ private:
             need += layout_acts(0, cap) - acts_size_;
             layout_acts(reinterpret_cast<uint64_t>(acts_), acts_cap_);  // the size query moved the pointers
         }
-        if (need > vram_left() + cache) return false;  // the caller tries a smaller chunk
+        if (need > vram_left() + cache || !grow_prompt_buffers(cap)) return false;  // the caller tries a smaller chunk
         borrowing_ = true;
         if (acts_cap_ < cap) alloc_acts(cap);
         for (uint8_t*& b : sreg_) {
@@ -2555,6 +2667,27 @@ private:
         }
     }
 
+    template <bool Gate>
+    void dispatch_mmq(Codec codec, uint64_t x, uint64_t y, uint32_t woff1, uint32_t soff1,
+                      uint32_t woff2, uint32_t soff2, int rows, int cols, uint32_t input_rows, uint32_t entries) {
+        const uint32_t blocks = input_rows * (cols / 32);
+        mmq_quantize<<<groups(blocks, 8), 256, 0, stream_>>>((const float*)x, (uint32_t*)mmq_codes_, (float2*)mmq_meta_, blocks);
+        auto launch = [&](auto tag) {
+            mmq_expert<decltype(tag)::value, Gate><<<dim3(rows / 64, entries), 256, 0, stream_>>>(
+                (const ExpertEntry*)dtab_, (const uint32_t*)(dtab_ + htab_toks_), (const uint32_t*)mmq_codes_,
+                (const float2*)mmq_meta_, (float*)y, woff1, soff1, woff2, soff2, rows, cols / 32);
+        };
+        switch (codec) {
+            case Codec::Q4K: launch(std::integral_constant<Codec, Codec::Q4K>{}); break;
+            case Codec::Q5K: launch(std::integral_constant<Codec, Codec::Q5K>{}); break;
+            case Codec::Q8: launch(std::integral_constant<Codec, Codec::Q8>{}); break;
+            case Codec::Q51: launch(std::integral_constant<Codec, Codec::Q51>{}); break;
+            case Codec::Q6K: launch(std::integral_constant<Codec, Codec::Q6K>{}); break;
+            default: throw std::runtime_error("unsupported MMQ expert codec");
+        }
+        ++mmq_products_;
+    }
+
     template <bool SwiGLU>
     void dispatch_expert(Codec codec, bool gemm, uint64_t tab, uint64_t tk, uint64_t x, uint64_t y, uint32_t woff1,
                          uint32_t soff1, uint32_t woff2, uint32_t soff2, uint32_t rows, uint32_t cols, uint32_t x_stride,
@@ -2643,46 +2776,80 @@ private:
                                    cudaMemcpyDeviceToDevice, stream_));
     }
 
+    bool prompt_projection(const CM& m, uint64_t x, uint64_t y, int n, bool packed = false) {
+        const size_t count = size_t(m.rows) * m.cols, inputs = size_t(n) * m.cols;
+        if (!prompt_fast_ || n < 512 || m.q6k || m.cols % 32 || m.rows % 16 ||
+            count > INT32_MAX || inputs > INT32_MAX ||
+            count > size_t(acts_cap_) * c_.top_k * c_.hidden * 2 ||
+            inputs > size_t(acts_cap_) * c_.top_k * c_.moe_inter * 2) {
+            mat(m, x, y, n, m.cols);
+            return false;
+        }
+        if (!packed)
+            pack_prompt_half<<<groups((uint32_t)inputs, 256), 256, 0, stream_>>>((const float*)x, nullptr, nullptr,
+                                                                                 (half*)act_, (int)inputs);
+        pack_prompt_half<<<groups((uint32_t)count, 256), 256, 0, stream_>>>(
+            (const float*)m.w, m.q8 ? (const int8_t*)m.w : nullptr, (const float*)m.s, (half*)ey_, (int)count);
+        const float one = 1, zero = 0;
+        check_blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, m.rows, n, m.cols, &one, (void*)ey_, CUDA_R_16F,
+                                m.cols, (void*)act_, CUDA_R_16F, m.cols, &zero, (void*)y, CUDA_R_32F, m.rows,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        return true;
+    }
+
     void deltanet(int l, int n, bool snap) {
         const CLayer& g = L_[l];
         const int s = slot_[l], H = c_.hidden;
-        mat(g.qkv, xn_, qkv_, n, H);
-        mat(g.z, xn_, z_, n, H);
-        mat(g.alpha, xn_, a_, n, H);
-        mat(g.beta, xn_, b_, n, H);
+        bool packed = prompt_projection(g.qkv, xn_, qkv_, n);
+        packed = prompt_projection(g.z, xn_, z_, n, packed);
+        packed = prompt_projection(g.alpha, xn_, a_, n, packed);
+        prompt_projection(g.beta, xn_, b_, n, packed);
         const size_t cs = (size_t)(c_.conv_kernel - 1) * c_.conv_dim() * 4;
-        const uint64_t cs_snap = snap ? reinterpret_cast<uint64_t>(conv_snap_ + s * cs) : 0;
-        if (snap)
-            conv1d_kernel<true><<<groups(c_.conv_dim(), 256), 256, 0, stream_>>>(
-                reinterpret_cast<float*>(qkv_), reinterpret_cast<const float*>(g.conv),
-                reinterpret_cast<float*>(conv_state_ + s * cs), n, c_.conv_dim(), cs_snap, (uint32_t)conv_state_sz_);
-        else
-            conv1d_kernel<false><<<groups(c_.conv_dim(), 256), 256, 0, stream_>>>(
-                reinterpret_cast<float*>(qkv_), reinterpret_cast<const float*>(g.conv),
-                reinterpret_cast<float*>(conv_state_ + s * cs), n, c_.conv_dim(), 0, 0);
-
         const size_t rs = (size_t)c_.lin_v_heads * c_.lin_k_dim * c_.lin_v_dim * 4;
-        const uint64_t rs_snap = snap ? reinterpret_cast<uint64_t>(rec_snap_ + s * rs) : 0;
-        if (snap)
-            deltanet_tiled_kernel<true><<<dim3(c_.lin_v_heads, c_.lin_v_dim / 16), 128, 0, stream_>>>(
-                reinterpret_cast<const float*>(qkv_), reinterpret_cast<const float*>(a_),
-                reinterpret_cast<const float*>(b_), reinterpret_cast<const float*>(g.neg_a),
-                reinterpret_cast<const float*>(g.dt_bias), reinterpret_cast<float*>(rec_state_ + s * rs),
-                reinterpret_cast<float*>(core_), n, c_.conv_dim(), c_.lin_key_dim(), c_.lin_v_heads,
-                c_.lin_v_heads / c_.lin_k_heads, rs_snap, (uint32_t)rec_state_sz_);
-        else
-            deltanet_tiled_kernel<false><<<dim3(c_.lin_v_heads, c_.lin_v_dim / 16), 128, 0, stream_>>>(
-                reinterpret_cast<const float*>(qkv_), reinterpret_cast<const float*>(a_),
-                reinterpret_cast<const float*>(b_), reinterpret_cast<const float*>(g.neg_a),
-                reinterpret_cast<const float*>(g.dt_bias), reinterpret_cast<float*>(rec_state_ + s * rs),
-                reinterpret_cast<float*>(core_), n, c_.conv_dim(), c_.lin_key_dim(), c_.lin_v_heads,
-                c_.lin_v_heads / c_.lin_k_heads, 0, 0);
+        const bool prompt =
+            prompt_fast_ && !snap && n >= 512 && size_t(n) * c_.conv_dim() <= size_t(acts_cap_) * c_.top_k * H;
+        if (prompt) {
+            prepare_recurrence<<<dim3(n, 2 * c_.lin_k_heads + c_.lin_v_heads), 128, 0, stream_>>>(
+                (const float*)qkv_, (const float*)g.conv, (const float*)(conv_state_ + s * cs), (float*)ey_, (float*)a_,
+                (float*)b_, (const float*)g.neg_a, (const float*)g.dt_bias, n, c_.lin_k_heads, c_.lin_v_heads);
+            CUDA_CHECK(cudaMemcpyAsync(conv_state_ + s * cs, (float*)qkv_ + size_t(n - 3) * c_.conv_dim(), cs,
+                                       cudaMemcpyDeviceToDevice, stream_));
+            prompt_recurrence<<<dim3(c_.lin_v_heads, 4), 128, 0, stream_>>>(
+                (float*)ey_, (float*)a_, (float*)b_, (float*)(rec_state_ + s * rs), (float*)core_, n, c_.lin_k_heads,
+                c_.lin_v_heads);
+        } else {
+            const uint64_t cs_snap = snap ? reinterpret_cast<uint64_t>(conv_snap_ + s * cs) : 0;
+            if (snap)
+                conv1d_kernel<true><<<groups(c_.conv_dim(), 256), 256, 0, stream_>>>(
+                    reinterpret_cast<float*>(qkv_), reinterpret_cast<const float*>(g.conv),
+                    reinterpret_cast<float*>(conv_state_ + s * cs), n, c_.conv_dim(), cs_snap,
+                    (uint32_t)conv_state_sz_);
+            else
+                conv1d_kernel<false><<<groups(c_.conv_dim(), 256), 256, 0, stream_>>>(
+                    reinterpret_cast<float*>(qkv_), reinterpret_cast<const float*>(g.conv),
+                    reinterpret_cast<float*>(conv_state_ + s * cs), n, c_.conv_dim(), 0, 0);
 
+            const uint64_t rs_snap = snap ? reinterpret_cast<uint64_t>(rec_snap_ + s * rs) : 0;
+            if (snap)
+                deltanet_tiled_kernel<true><<<dim3(c_.lin_v_heads, c_.lin_v_dim / 16), 128, 0, stream_>>>(
+                    reinterpret_cast<const float*>(qkv_), reinterpret_cast<const float*>(a_),
+                    reinterpret_cast<const float*>(b_), reinterpret_cast<const float*>(g.neg_a),
+                    reinterpret_cast<const float*>(g.dt_bias), reinterpret_cast<float*>(rec_state_ + s * rs),
+                    reinterpret_cast<float*>(core_), n, c_.conv_dim(), c_.lin_key_dim(), c_.lin_v_heads,
+                    c_.lin_v_heads / c_.lin_k_heads, rs_snap, (uint32_t)rec_state_sz_);
+            else
+                deltanet_tiled_kernel<false><<<dim3(c_.lin_v_heads, c_.lin_v_dim / 16), 128, 0, stream_>>>(
+                    reinterpret_cast<const float*>(qkv_), reinterpret_cast<const float*>(a_),
+                    reinterpret_cast<const float*>(b_), reinterpret_cast<const float*>(g.neg_a),
+                    reinterpret_cast<const float*>(g.dt_bias), reinterpret_cast<float*>(rec_state_ + s * rs),
+                    reinterpret_cast<float*>(core_), n, c_.conv_dim(), c_.lin_key_dim(), c_.lin_v_heads,
+                    c_.lin_v_heads / c_.lin_k_heads, 0, 0);
+        }
         gated_norm_sigmoid_kernel<<<dim3(n, c_.lin_v_heads), 128, 0, stream_>>>(
             reinterpret_cast<float*>(core_), reinterpret_cast<const float*>(z_),
             reinterpret_cast<const float*>(g.lnorm), c_.lin_v_heads, c_.rms_eps);
         qx_valid_ = false;
-        mat(g.out, core_, mix_, n, c_.lin_value_dim());
+        prompt_projection(g.out, core_, mix_, n);
     }
 
     template <class Fn>
@@ -2701,44 +2868,115 @@ private:
         CUDA_CHECK(cudaGraphLaunch(it->second, stream_));
     }
 
-    void attention(int l, int n, int pos, std::vector<int>& deferred, const AttnDynParams* dyn = nullptr, int fixed_splits = 0) {
+    void finish_index_updates(const std::vector<QsaUpdate>& updates, int n, int pos) {
+        for (auto u : updates) {
+            const float* host = (float*)hqsa_ + size_t(qsa_slot_[u.layer]) * host_cap_ * c_.hidden;
+            qsa_.update(u.layer, u.projected ? nullptr : host, n, pos, u.projected ? host : nullptr);
+        }
+    }
+
+    void attention(int l, int n, int pos, std::vector<QsaUpdate>& deferred, const AttnDynParams* dyn = nullptr,
+                   int fixed_splits = 0, bool kv_only = false) {
         const CLayer& g = L_[l];
         const int H = c_.hidden, AD = c_.n_heads * c_.head_dim;
         const size_t kv = (size_t)slot_[l] * kv_cap_ * c_.n_kv_heads * c_.head_dim * 2;
-        bool masked = false;
+        auto project = [&] {
+            if (!kv_only)
+                mat(g.q, xn_, qg_, n, H);
+            mat(g.k, xn_, kb_, n, H);
+            mat(g.v, xn_, vb_, n, H);
+            qk_norm_rope_kv16_kernel<<<dim3(n, (kv_only ? 0 : c_.n_heads) + c_.n_kv_heads), 256, 0, stream_>>>(
+                reinterpret_cast<const float*>(qg_), reinterpret_cast<const float*>(kb_),
+                reinterpret_cast<const float*>(vb_), reinterpret_cast<float*>(qo_),
+                reinterpret_cast<uint32_t*>(kcache_ + kv), reinterpret_cast<uint32_t*>(vcache_ + kv),
+                reinterpret_cast<const float*>(g.qn), reinterpret_cast<const float*>(g.kn),
+                reinterpret_cast<const float*>(rope_), pos, dyn, kv_only ? 0 : c_.n_heads, c_.n_kv_heads, c_.rope_dim,
+                c_.rms_eps);
+        };
+        bool masked = false, selected = false, qkv_started = false;
         if (qsa_slot_[l] >= 0) {
-            const size_t ho = (size_t)qsa_slot_[l] * NMAX * H * 4;
-            CUDA_CHECK(cudaMemcpyAsync(hqsa_ + ho, reinterpret_cast<void*>(xn_), (size_t)n * H * 4,
-                                       cudaMemcpyDeviceToHost, stream_));
-            if (!dyn && qsa_.needs_select(l, pos, n)) {
-                CUDA_CHECK(cudaStreamSynchronize(stream_));
-                const float* xn = reinterpret_cast<const float*>(hqsa_ + ho);
-                std::vector<std::vector<int>> blocks;
-                qsa_.update(l, xn, n, pos);
-                qsa_.select(l, xn, n, pos, blocks);
-                uint32_t* mask = reinterpret_cast<uint32_t*>(hmask_);
-                for (int t = 0; t < n; t++) {
-                    uint32_t* m = mask + (size_t)t * mask_words_;
-                    std::fill(m, m + mask_words_, blocks[t].empty() ? 0xFFFFFFFFu : 0u);
-                    for (int b : blocks[t]) m[b >> 5] |= 1u << (b & 31);
+            const int cr = w_.layers[l].compress, top = qsa_.top_blocks(l), blocks = (pos + n) / cr;
+            const bool select = !dyn && !kv_only && qsa_.needs_select(l, pos, n);
+            const size_t scratch = size_t(acts_cap_) * c_.top_k * c_.hidden;
+            selected = sparse_ && select && n >= 2048 && pos % cr == 0 && g.index_q_norm && top > 0 &&
+                       size_t(blocks) * 128 <= size_t(acts_cap_) * AD &&
+                       size_t(n) * top <= size_t(acts_cap_) * c_.top_k * c_.moe_inter && size_t(blocks) * 4 <= scratch;
+            float* host = (float*)hqsa_ + size_t(qsa_slot_[l]) * host_cap_ * H;
+            if (selected) {
+                ++sparse_batches_;
+                mat(g.index_q, xn_, qg_, n, H);
+                mat(g.index_k, xn_, kb_, n, H);
+                CUDA_CHECK(cudaMemcpyAsync(host, (void*)kb_, size_t(n) * 128 * 4, cudaMemcpyDeviceToHost, stream_));
+                if (pos)
+                    CUDA_CHECK(cudaMemcpyAsync((void*)qo_, qsa_.pooled_keys(l), size_t(pos / cr) * 128 * 4,
+                                               cudaMemcpyHostToDevice, stream_));
+                prepare_index<<<dim3(n, 5), 128, 0, stream_>>>((float*)qg_, (float*)kb_, (float*)qo_,
+                                                               (float*)g.index_q_norm, (float*)g.index_k_norm,
+                                                               (float*)rope_, pos, n, cr, c_.rope_dim, c_.rms_eps);
+                const int batch = int(std::min<size_t>(n, scratch / (4 * size_t(blocks))));
+                const float one = 1, zero = 0;
+                for (int t = 0; t < n; t += batch) {
+                    int m = std::min(batch, n - t);
+                    check_blas(cublasSgemm(blas_, CUBLAS_OP_T, CUBLAS_OP_N, blocks, m * 4, 128, &one, (float*)qo_, 128,
+                                           (float*)qg_ + size_t(t) * 512, 128, &zero, (float*)ey_, blocks));
+                    select_blocks<<<m, 256, 0, stream_>>>((float*)ey_, blocks, (unsigned*)act_ + size_t(t) * top,
+                                                          pos + t, cr, top);
                 }
-                CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(dmask_), hmask_, (size_t)n * mask_words_ * 4,
-                                           cudaMemcpyHostToDevice, stream_));
-                masked = true;
-            } else if (!dyn) {
-                deferred.push_back(l);
+                deferred.push_back({l, true});
+            } else {
+                const bool projected = project_qsa_ && select && n >= GEMM_MIN && g.index_q_norm;
+                const size_t keys = size_t(n) * c_.idx_dim;
+                if (projected) {
+                    mat(g.index_k, xn_, kb_, n, H);
+                    mat(g.index_q, xn_, qg_, n, H);
+                    CUDA_CHECK(cudaMemcpyAsync(host, (void*)kb_, keys * 4, cudaMemcpyDeviceToHost, stream_));
+                    CUDA_CHECK(cudaMemcpyAsync(host + keys, (void*)qg_, keys * c_.idx_heads * 4, cudaMemcpyDeviceToHost,
+                                               stream_));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(host, (void*)xn_, size_t(n) * H * 4, cudaMemcpyDeviceToHost, stream_));
+                }
+                if (select) {
+                    if (n >= 128 || projected) {
+                        CUDA_CHECK(cudaEventRecord(route_done_, stream_));
+                        project();
+                        qkv_started = true;
+                        CUDA_CHECK(cudaEventSynchronize(route_done_));
+                    } else {
+                        CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    }
+                    std::vector<std::vector<int>> blocks_by_token;
+                    qsa_.update(l, projected ? nullptr : host, n, pos, projected ? host : nullptr);
+                    qsa_.select(l, projected ? nullptr : host, n, pos, blocks_by_token,
+                                projected ? host + keys : nullptr, (uint32_t*)hmask_, mask_words_);
+                    CUDA_CHECK(cudaMemcpyAsync((void*)dmask_, hmask_, size_t(n) * mask_words_ * 4,
+                                               cudaMemcpyHostToDevice, stream_));
+                    masked = true;
+                } else if (!dyn)
+                    deferred.push_back({l});
             }
         }
-        mat(g.q, xn_, qg_, n, H);
-        mat(g.k, xn_, kb_, n, H);
-        mat(g.v, xn_, vb_, n, H);
-        qk_norm_rope_kv16_kernel<<<dim3(n, c_.n_heads + c_.n_kv_heads), 256, 0, stream_>>>(
-            reinterpret_cast<const float*>(qg_), reinterpret_cast<const float*>(kb_), reinterpret_cast<const float*>(vb_),
-            reinterpret_cast<float*>(qo_), reinterpret_cast<uint32_t*>(kcache_ + kv),
-            reinterpret_cast<uint32_t*>(vcache_ + kv), reinterpret_cast<const float*>(g.qn),
-            reinterpret_cast<const float*>(g.kn), reinterpret_cast<const float*>(rope_), pos, dyn, c_.n_heads,
-            c_.n_kv_heads, c_.rope_dim, c_.rms_eps);
+        if (!qkv_started)
+            project();
 
+        if (kv_only)
+            return;
+        if (selected || (prompt_fast_ && n >= 128 && (!masked || project_qsa_) && !dyn)) {
+            if (selected)
+                prompt_attention<true><<<dim3(n, c_.n_kv_heads), 128, 0, stream_>>>(
+                    (float*)qo_, (half*)(kcache_ + kv), (half*)(vcache_ + kv), (float*)qg_, (float*)att_,
+                    (unsigned*)act_, n, pos, c_.n_heads, c_.n_kv_heads, w_.layers[l].compress, qsa_.top_blocks(l));
+            else if (masked)
+                prompt_attention<false, true><<<dim3(groups(n, 16), c_.n_heads), 128, 0, stream_>>>(
+                    (float*)qo_, (half*)(kcache_ + kv), (half*)(vcache_ + kv), (float*)qg_, (float*)att_,
+                    (unsigned*)dmask_, n, pos, c_.n_heads, c_.n_kv_heads, w_.layers[l].compress, mask_words_);
+            else
+                prompt_attention<false><<<dim3(groups(n, 16), c_.n_heads), 128, 0, stream_>>>(
+                    (float*)qo_, (half*)(kcache_ + kv), (half*)(vcache_ + kv), (float*)qg_, (float*)att_, nullptr, n,
+                    pos, c_.n_heads, c_.n_kv_heads, 1, 0);
+            qx_valid_ = false;
+            mat(g.o, att_, mix_, n, AD);
+            return;
+        }
         const int maxlen = pos + n;
         int splits = fixed_splits ? fixed_splits : (n <= NT ? (maxlen + 255) / 256 : (maxlen + 1023) / 1024);
         if (!fixed_splits) splits = std::max(1, std::min(splits, std::min(64, ATT_PART_MAX / n)));
@@ -2768,7 +3006,9 @@ private:
         moe_route_kernel<<<n, 256, 0, stream_>>>(reinterpret_cast<const float*>(rlogits_),
                                                  reinterpret_cast<uint32_t*>(sel_), reinterpret_cast<float*>(selw_), E, TK);
         CUDA_CHECK(cudaMemcpyAsync(hsel_, reinterpret_cast<void*>(sel_), (size_t)n * TK * 4, cudaMemcpyDeviceToHost, stream_));
-        CUDA_CHECK(cudaMemcpyAsync(hxn_, reinterpret_cast<void*>(xn_), (size_t)n * H * 4, cudaMemcpyDeviceToHost, stream_));
+        // The draft layer can use CPU experts. Keep short captured graphs reusable for decode as well.
+        if (!stream_on_ || l >= c_.n_layers || (use_graph_ && n <= NT))
+            CUDA_CHECK(cudaMemcpyAsync(hxn_, reinterpret_cast<void*>(xn_), (size_t)n * H * 4, cudaMemcpyDeviceToHost, stream_));
     }
 
     void moe(int l, int n, uint64_t x_addr, bool route_already_queued = false) {
@@ -2935,9 +3175,13 @@ private:
                                        cudaMemcpyHostToDevice, stream_));
             CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(dtab_ + htab_toks_), htab_ + htab_toks_,
                                        gpu_rows * 4, cudaMemcpyHostToDevice, stream_));
-            dispatch_expert<true>(g.cu, gemm, dtab_, dtab_ + htab_toks_, xn_, act_, 0, g.s_gate, g.off_up, g.s_up,
+            if (use_mmq_ && st && gemm)
+                dispatch_mmq<true>(g.cu, xn_, act_, 0, g.s_gate, g.off_up, g.s_up, I, H, n, ne);
+            else dispatch_expert<true>(g.cu, gemm, dtab_, dtab_ + htab_toks_, xn_, act_, 0, g.s_gate, g.off_up, g.s_up,
                                   I, H, H, I, 0, ne);
-            dispatch_expert<false>(g.cd, gemm, dtab_, dtab_ + htab_toks_, act_, ey_, g.off_down, g.s_down, 0, 0,
+            if (use_mmq_ && st && gemm)
+                dispatch_mmq<false>(g.cd, act_, ey_, g.off_down, g.s_down, 0, 0, H, I, gpu_rows, ne);
+            else dispatch_expert<false>(g.cd, gemm, dtab_, dtab_ + htab_toks_, act_, ey_, g.off_down, g.s_down, 0, 0,
                                    H, I, I, H, 1, ne);
         }
 
@@ -3114,7 +3358,7 @@ private:
         if (ple_hist_)
             CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(emb_), hemb_, (size_t)n * H * 4, cudaMemcpyHostToDevice, stream_));
 
-        std::vector<int> deferred;
+        std::vector<QsaUpdate> deferred;
         const bool snap = spec && n > 1;
         const int maxlen = pos_ + n;
         int attn_splits = n <= NT ? (maxlen + 255) / 256 : (maxlen + 1023) / 1024;
@@ -3130,7 +3374,7 @@ private:
             const CLayer& g = L_[l];
             const bool can_graph = use_graph_ && n <= NT && (!w_.layers[l].full_attn || !qsa_.needs_select(l, pos_, n));
             if (can_graph) {
-                if (w_.layers[l].full_attn && qsa_slot_[l] >= 0) deferred.push_back(l);
+                if (w_.layers[l].full_attn && qsa_slot_[l] >= 0) deferred.push_back({l});
                 const uint64_t gkey = w_.layers[l].full_attn
                                           ? ((1ull << 56) | ((uint64_t)l << 24) | ((uint64_t)n << 16) | (uint64_t)attn_splits)
                                           : ((0ull << 56) | ((uint64_t)l << 16) | ((uint64_t)n << 1) | (snap ? 1ull : 0ull));
@@ -3169,13 +3413,13 @@ private:
         t_tail_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
         if (stream) stream_end();
         if (logits) std::memcpy(logits, hlog_, (size_t)c_.vocab * 4 * n_out);
-        for (int l : deferred)
-            qsa_.update(l, reinterpret_cast<const float*>(hqsa_ + (size_t)qsa_slot_[l] * NMAX * H * 4), n, pos_);
+        finish_index_updates(deferred, n, pos_);
         pos_ += n;
     }
 
     // x_off: the rows are a part of a longer trunk pass, starting at its row x_off.
-    void mtp_run(const int* toks, int n, int p0, float* logits, bool from_trunk, bool commit, int x_off = 0) {
+    void mtp_run(const int* toks, int n, int p0, float* logits, bool from_trunk, bool commit, int x_off = 0,
+                 bool streamed_prefill = false) {
         if (filling_) fills_landed();
         ensure_kv(std::min(max_ctx_, p0 + n + 1));
         const int H = c_.hidden, HC = c_.hc_dim(), l = c_.n_layers;
@@ -3202,7 +3446,7 @@ private:
             CUDA_CHECK(cudaMemcpyAsync(hlast_, reinterpret_cast<uint8_t*>(x_) + (size_t)(x_off + n - 1) * HC * 4, (size_t)HC * 4,
                                        cudaMemcpyDeviceToDevice, stream_));
 
-        std::vector<int> deferred;
+        std::vector<QsaUpdate> deferred;
         const bool can_graph = use_graph_ && n <= NT && !qsa_.needs_select(l, p0, n);
         if (can_graph) {
             const int maxlen = p0 + n;
@@ -3212,7 +3456,7 @@ private:
             h_attn_params_->n_split = (uint32_t)attn_splits;
             CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(d_attn_params_), h_attn_params_, sizeof(AttnDynParams),
                                        cudaMemcpyHostToDevice, stream_));
-            if (qsa_slot_[l] >= 0) deferred.push_back(l);
+            if (qsa_slot_[l] >= 0) deferred.push_back({l});
             const uint64_t gkey = (1ull << 56) | ((uint64_t)l << 24) | ((uint64_t)n << 16) | (uint64_t)attn_splits;
             run_graph(pre_moe_graphs_, gkey, [&] {
                 add_rmsnorm_kernel<<<n, 256, 0, stream_>>>(
@@ -3244,10 +3488,17 @@ private:
                 reinterpret_cast<float*>(mcat_), H, c_.hc);
             qx_valid_ = false;
             mat(mtp_eh_, mcat_, mx_, n * c_.hc, 2 * H);
+            // During bulk draft catch-up only K/V and the indexer's keys survive this call.
+            const bool cache_only = streamed_prefill && n > NT;
+            const auto previous_inject = inj_cur_;
             hc_mix(g.hc_attn, mx_, n);
-            attention(l, n, p0, deferred);
-            hc_mix(g.hc_ffn, mx_, n, true);
-            moe(l, n, mx_, false);
+            attention(l, n, p0, deferred, nullptr, 0, cache_only);
+            if (cache_only) {
+                inj_cur_ = previous_inject;  // keep the two-mixer scratch-buffer rotation
+            } else {
+                hc_mix(g.hc_ffn, mx_, n, true);
+                moe(l, n, mx_, false);
+            }
         }
 
         if (sync_head_) CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -3262,8 +3513,7 @@ private:
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         t_mtail_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
         if (logits) std::memcpy(logits, hlog_, (size_t)c_.vocab * 4);
-        for (int dl : deferred)
-            qsa_.update(dl, reinterpret_cast<const float*>(hqsa_ + (size_t)qsa_slot_[dl] * NMAX * H * 4), n, p0);
+        finish_index_updates(deferred, n, p0);
     }
 
     const Q4Config& c_;
@@ -3282,6 +3532,11 @@ private:
     size_t dev_alloc_bytes_ = 0;
 
     ThreadPool cpu_;
+    cublasHandle_t blas_ = nullptr;
+    bool use_mmq_ = false;
+    uint64_t mmq_codes_ = 0, mmq_meta_ = 0, mmq_products_ = 0;
+    bool prompt_fast_ = false, sparse_ = false, project_qsa_ = false;
+    uint64_t sparse_batches_ = 0;
     QsaIndexer qsa_;
 
     std::vector<CLayer> L_;
@@ -3362,7 +3617,8 @@ private:
     double t_gpu_ = 0, t_cpu_ = 0, t_fill_ = 0;
     double t_tail_ = 0, t_mtail_ = 0;  // end of a trunk / draft pass: output head and the final wait
     // Long prompts (stream_prepare .. stream_give_back), as in qwen4_vk.cpp
-    int stream_min_ = STREAM_MIN, stream_chunk_ = NMAX, stream_threads_ = 12;
+    int host_cap_ = 0;
+    int stream_min_ = STREAM_MIN, stream_chunk_ = 0, stream_threads_ = 12;
     uint8_t* acts_ = nullptr;                    // the activations, sized for acts_cap_ tokens
     size_t acts_size_ = 0;
     int acts_cap_ = 0;

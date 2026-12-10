@@ -45,7 +45,7 @@ namespace {
 
 using namespace vkc;
 
-constexpr int NMAX = 8192;          // max tokens per forward chunk (streamed experts, see stream_run)
+constexpr int NMAX = 32768;         // max tokens per forward chunk (streamed experts, see stream_run)
 constexpr int NSMALL = 1024;        // max tokens per chunk when the CPU computes the uncached experts
 // Prompts from this many tokens are read in chunks of up to NMAX with every uncached expert streamed to the
 // card. Streaming a layer costs the same whatever the chunk holds (about 1.3 GB repacked and copied), the CPU
@@ -70,7 +70,6 @@ constexpr int KV_START = 16384;      // tokens the K/V caches start with
 // card filled to the brim can freeze the desktop, and an overcommitted one is far slower).
 static const VkDeviceSize VRAM_MARGIN =
     (VkDeviceSize)(std::getenv("QW_VRAM_MARGIN_MB") ? std::max(0, std::atoi(std::getenv("QW_VRAM_MARGIN_MB"))) : 2048) << 20;
-constexpr float DRAFT_P_MIN = 0.5f; // stop drafting when the draft head's best token is less likely than this
 
 // Push-constant layouts (must match the shaders, std430)
 struct PcMat { uint64_t w1, s1, w2, s2, x, y; uint32_t rows, cols, n, x_stride, y_stride, post; float post_scale; };
@@ -104,6 +103,8 @@ struct GHc { Ptr norm; GM down, up, inject; bool has_inject = false; };
 
 struct GLayer {
     GHc hc_attn, hc_ffn;
+    GM idx_q, idx_k;
+    Ptr idx_q_norm, idx_k_norm;
     GM q, k, v, o; Ptr qn, kn;                                   // attention
     GM qkv, z, out, alpha, beta; Ptr conv, neg_a, dt_bias, lnorm;  // deltanet
     GM ple_key, ple_value; Ptr ple_wk, ple_wq, ple_wc, ple_conv;   // PLE
@@ -112,7 +113,7 @@ struct GLayer {
     uint32_t off_up = 0, off_down = 0, s_gate = 0, s_up = 0, s_down = 0;
     VkDeviceSize slot_size = 0;
     int cls = 0;
-    std::string pipe_up, pipe_down, gemm_up, gemm_down;
+    std::string pipe_up, pipe_down, gemm_up, gemm_down, mmq_up, mmq_up_packed, mmq_down;
 };
 
 uint32_t groups(uint32_t n, uint32_t per) { return (n + per - 1) / per; }
@@ -199,6 +200,7 @@ public:
         if (const char* ev = std::getenv("QW_STREAM_THREADS")) stream_threads_ = std::max(1, std::atoi(ev));
         if (!gpu_.copy_engine()) stream_min_ = 0;  // the stream thread needs a queue of its own
         build_arena();
+        if (!stream_chunk_ && xarena_.empty()) stream_chunk_ = 8192;
         reset();
         warm_experts();
     }
@@ -336,22 +338,34 @@ public:
 
     void forward(const int* tokens, int n, float* logits) override {
         check_tokens(tokens, n);
+        // Reserve the growing K/V cache before lending the remaining VRAM to a streamed prompt.
+        const int kv_needed = pos_ + n + (draft_ && pos_ + n < max_ctx_);
+        if (kv_needed > kv_cap_) {
+            if (filling_) fills_landed();
+            ensure_kv(kv_needed);
+        }
         for (int done = 0; done < n;) {
             const int rem = n - done, p0 = pos_;
             bool stream = stream_min_ > 0 && rem >= stream_min_;
-            int m = std::min(stream ? stream_chunk_ : NSMALL, rem);
+            // Use 8K blocks on long Vulkan passes, but finish in one pass when at most 12K remain.
+            const int auto_chunk = rem <= 12288 ? rem : 8192;
+            const int limit = stream_chunk_ ? stream_chunk_ : auto_chunk;
+            int m = std::min(stream ? limit : NSMALL, rem);
             if (stream) {  // the largest chunk whose buffers the expert cache can lend
+                // Untiled experts use one Y workgroup per NT rows, rounded up per expert.
+                if (c_.moe_inter % 64 && c_.top_k > 0)
+                    m = std::min(m, (65535 - c_.n_experts) * NT / c_.top_k);
                 int cap = (m + NSMALL - 1) / NSMALL * NSMALL;
                 while (cap >= NSMALL && !stream_prepare(cap)) cap -= NSMALL;
                 stream = cap >= NSMALL;
-                m = std::min(stream ? cap : NSMALL, rem);
+                m = stream ? std::min(m, cap) : std::min(rem, NSMALL);
             }
+            if (stream && std::getenv("QW_PROFILE"))
+                std::fprintf(stderr, "[vulkan] streamed prompt chunk: %d tokens at position %d\n", m, p0);
             forward_chunk(tokens + done, m, done + m == n ? logits : nullptr, false, stream);
             if (draft_) {  // keep the draft block's KV cache in step
-                if (stream) stream_draft_layer();
                 for (int o = 0; o < m; o += NSMALL)
-                    mtp_run(tokens + done + o, std::min(NSMALL, m - o), p0 + o, nullptr, true, true, o);
-                stream_mtp_ = false;
+                    mtp_run(tokens + done + o, std::min(NSMALL, m - o), p0 + o, nullptr, true, true, o, stream);
             }
             done += m;
         }
@@ -369,12 +383,8 @@ public:
         mlogits_.resize(c_.vocab);
         for (int k = 0; k < n; k++) {
             mtp_run(&token, 1, pos_ + k, mlogits_.data(), k == 0, false);
-            // probability of the best token under the draft head
-            const int best = (int)(std::max_element(mlogits_.begin(), mlogits_.end()) - mlogits_.begin());
-            const float mx = mlogits_[best];
-            double sum = 0;
-            for (float v : mlogits_) sum += std::exp((double)(v - mx));
-            if (1.0 / sum < DRAFT_P_MIN) break;
+            const int best = q4_draft_token(mlogits_.data(), c_.vocab);
+            if (best < 0) break;
             out[cnt++] = token = best;
         }
         return cnt;
@@ -423,6 +433,10 @@ private:
     Uploader up_;
     Uploader fill_up_;                        // cache fills: repacked in parallel, uploaded without waiting
     ThreadPool cpu_;
+    Ptr mmq_codes_, mmq_meta_;
+    const bool pack_routes_ = std::getenv("QW_MMQ_PACK") && std::atoi(std::getenv("QW_MMQ_PACK")) != 0;
+    bool sparse_prompt_ = !std::getenv("QW_SPARSE_PROMPT") || std::atoi(std::getenv("QW_SPARSE_PROMPT")) != 0;
+    bool project_qsa_ = std::getenv("QW_PROJECT_QSA") && std::atoi(std::getenv("QW_PROJECT_QSA")) != 0;
     QsaIndexer qsa_;
 
     std::vector<GLayer> L_;
@@ -468,10 +482,10 @@ private:
     // host-visible
     Buf* hx_ = nullptr;     // residual streams of the current chunk (hc copies of the token embedding)
     Buf* hemb_ = nullptr;   // PLE n-gram embeddings of the current chunk
-    Buf* hsel_ = nullptr;   // selected expert ids of the current layer, [NMAX * top_k]
+    Buf* hsel_ = nullptr;   // selected expert ids of the current layer, [host_cap_ * top_k]
     Buf* hlog_ = nullptr;   // final logits
-    Buf* hqsa_ = nullptr;   // block inputs of the QSA layers, [qsa slot][NMAX][hidden] (GPU -> CPU)
-    Buf* hmask_ = nullptr;  // QSA selection bitmask, [NMAX][mask_words] (CPU -> GPU)
+    Buf* hqsa_ = nullptr;   // block inputs of the QSA layers, [qsa slot][host_cap_][hidden] (GPU -> CPU)
+    Buf* hmask_ = nullptr;  // QSA selection bitmask, [host_cap_][mask_words] (CPU -> GPU)
 
     // experts
     struct Slot { Buf* buf = nullptr; VkDeviceSize off = 0; int key = -1; uint64_t tick = 0; };
@@ -514,13 +528,14 @@ private:
     std::chrono::steady_clock::time_point moe_end_{};
     // Long prompts (stream_prepare .. stream_give_back): chunks of up to NMAX tokens, the uncached experts of
     // every layer streamed into one of two VRAM regions a layer ahead of the trunk.
-    int stream_min_ = STREAM_MIN, stream_chunk_ = NMAX, stream_threads_ = 12;
+    int host_cap_ = 0;
+    int stream_min_ = STREAM_MIN, stream_chunk_ = 0, stream_threads_ = 12;
     Buf* acts_ = nullptr;                        // the activations, sized for acts_cap_ tokens
     int acts_cap_ = 0;
     Buf* stream_[2] = {nullptr, nullptr};        // VRAM regions, layer l uses stream_[l & 1]
     Buf* sstage_[2] = {nullptr, nullptr};        // their staging buffers (host), without the arena
     std::vector<Buf*> xarena_;                   // per layer: all its experts in slot layout, host memory (build_arena)
-    bool borrowing_ = false, stream_on_ = false, stream_mtp_ = false;
+    bool borrowing_ = false, stream_on_ = false;
     std::vector<std::pair<int, size_t>> borrowed_;  // (class, slots) of the cache buffers released for the above
     std::vector<std::vector<int>> stream_list_;  // per layer: the experts streamed, in region order
     std::vector<int> stream_idx_;                // key -> index in its layer's region, -1 when cached
@@ -643,6 +658,20 @@ private:
             g.hc_ffn = up_hc(W.hc_ffn);
             if (W.full_attn) {
                 slot_.push_back(nf++);
+                const bool sparse = sparse_prompt_ && gpu_.sparse_coop() && c_.idx_dim == 128 &&
+                                    c_.idx_heads == 4 && c_.rope_dim <= 128 && c_.head_dim == 256 &&
+                                    c_.n_heads % c_.n_kv_heads == 0 && c_.n_heads / c_.n_kv_heads <= 16;
+                if ((project_qsa_ || sparse) && W.compress > 0 && qsa_.needs_select(l, 0, max_ctx_) &&
+                    c_.idx_dim <= c_.n_kv_heads * c_.head_dim &&
+                    (int64_t)(c_.idx_heads + 1) * c_.idx_dim <= c_.hidden &&
+                    (int64_t)c_.idx_heads * c_.idx_dim <= 2LL * c_.n_heads * c_.head_dim) {
+                    g.idx_q = up_dense(W.idx_q);
+                    g.idx_k = up_dense(W.idx_k);
+                    if (sparse) {
+                        g.idx_q_norm = up_f32(W.idx_q_norm);
+                        g.idx_k_norm = up_f32(W.idx_k_norm);
+                    }
+                }
                 g.q = up_dense(W.q); g.k = up_dense(W.k); g.v = up_dense(W.v); g.o = up_dense(W.o);
                 g.qn = up_norm_minus1(W.q_norm);
                 g.kn = up_norm_minus1(W.k_norm);
@@ -688,7 +717,6 @@ private:
         const int H = c_.hidden, HC = c_.hc_dim(), TK = c_.top_k;
         const int n_lin = (int)std::count(c_.is_full_attn.begin(), c_.is_full_attn.end(), false);
         const int n_full = (int)L_.size() - n_lin;  // includes the draft block
-        const int n_qsa = (int)std::count_if(qsa_slot_.begin(), qsa_slot_.end(), [](int s) { return s >= 0; });
         ple_hist_ = c_.ple_ngram > 0 ? (c_.ple_kernel - 1) * c_.ple_ngram : 0;
         int max_blocks = 1;
         for (size_t l = 0; l < L_.size(); l++)
@@ -696,19 +724,20 @@ private:
         mask_words_ = (max_blocks + 31) / 32;
         toks_.assign(max_ctx_, 0);
 
+        if (!grow_prompt_buffers(NSMALL)) throw std::runtime_error("out of host memory for prompt buffers");
         alloc_acts(NSMALL);
         logits_ = arena_.alloc((VkDeviceSize)c_.vocab * 4 * (draft_ + 1));
         const size_t max_qcols = (size_t)std::max({HC, 2 * H, c_.lin_value_dim(), c_.n_heads * c_.head_dim,
                                                    c_.shared_inter, c_.moe_inter});
         xq_ = arena_.alloc((VkDeviceSize)NT * max_qcols);
         xs_ = arena_.alloc((VkDeviceSize)NT * (max_qcols / 32) * 4);
-        // the K/V caches hold half floats (the kv16 shader variants), which is what makes a 256K context fit
+        // Each layer holds FP16 rows or packed INT8 rows with four scales per head.
         // They cover kv_cap_ tokens and grow with the conversation (ensure_kv), so the context limit costs no
         // VRAM until it is used.
         n_kv_slots_ = n_full;
         const char* ks = std::getenv("QW_KV_START");  // tests force growth with a small start
         kv_cap_ = std::min(max_ctx_, ks ? std::max(1, std::atoi(ks)) : KV_START);
-        const VkDeviceSize kv = (VkDeviceSize)n_full * kv_cap_ * c_.n_kv_heads * c_.head_dim * 2;
+        const VkDeviceSize kv = (VkDeviceSize)n_full * kv_layer_bytes(kv_cap_);
         kv_bytes_ = 2 * kv;
         kcache_ = gpu_.create(std::max<VkDeviceSize>(kv, 256), Mem::Device);
         vcache_ = gpu_.create(std::max<VkDeviceSize>(kv, 256), Mem::Device);
@@ -728,18 +757,12 @@ private:
             conv_snap_ = gpu_.create(cs * draft_, Mem::Device);
             rec_snap_ = gpu_.create(rs * draft_, Mem::Device);
         }
-        hx_ = gpu_.create((VkDeviceSize)NMAX * HC * 4, Mem::HostUpload);
-        hemb_ = gpu_.create((VkDeviceSize)NMAX * H * 4, Mem::HostUpload);
-        hsel_ = gpu_.create((VkDeviceSize)NMAX * TK * 4, Mem::HostRead);
-        hxn_ = gpu_.create((VkDeviceSize)NMAX * H * 4, Mem::HostRead);
         hcy_ = gpu_.create((VkDeviceSize)NSMALL * TK * H * 2, Mem::HostUpload);
         const VkDeviceSize ne = (VkDeviceSize)NMAX * TK;
         htab_toks_ = align256(ne * sizeof(ExpertEntry));
         htab_comb_ = align256(htab_toks_ + ne * 4);
         htab_ = gpu_.create(htab_comb_ + ne * 4, Mem::HostUpload);
         hlog_ = gpu_.create((VkDeviceSize)c_.vocab * 4 * (draft_ + 1), Mem::HostRead);
-        hqsa_ = gpu_.create(std::max<VkDeviceSize>((VkDeviceSize)n_qsa * NMAX * H * 4, 256), Mem::HostRead);
-        hmask_ = gpu_.create((VkDeviceSize)NMAX * mask_words_ * 4, Mem::HostUpload);
     }
 
     // The per-token activations for chunks of up to `cap` tokens, laid out in one buffer (buf == nullptr: only
@@ -755,25 +778,11 @@ private:
         };
         auto act = [&](size_t floats) { return bytes((VkDeviceSize)floats * 4); };
         x_ = act(n * HC);
-        xnorm_ = act(n * HC);
-        gate_ = act(n * HC);
-        lo_ = act(n * c_.hc_rank);
         inj_ = act(n * c_.hc * c_.hc);  // room for the per-stream parts of the fused step
         inj2_ = act(n * c_.hc * c_.hc);
         inj_cur_ = inj_;
         xn_ = act(n * H);
         mix_ = act(n * H);
-        qkv_ = act(n * c_.conv_dim());
-        z_ = act(n * c_.lin_value_dim());
-        a_ = act(n * c_.lin_v_heads);
-        b_ = act(n * c_.lin_v_heads);
-        core_ = act(n * c_.lin_value_dim());
-        qg_ = act(n * c_.n_heads * c_.head_dim * 2);
-        kb_ = act(n * c_.n_kv_heads * c_.head_dim);
-        vb_ = act(n * c_.n_kv_heads * c_.head_dim);
-        qo_ = act(n * c_.n_heads * c_.head_dim);
-        att_ = act(n * c_.n_heads * c_.head_dim);
-        part_ = act(std::max<size_t>(ATT_PART_MAX, n) * c_.n_heads * (c_.head_dim + 2));
         sact_ = act(n * c_.shared_inter);
         sy_ = act(n * H);
         sgate_ = act(n);
@@ -791,15 +800,80 @@ private:
             men_ = act(sm * H);
             memb_ = act(sm * H);
         }
+        if (ple_hist_) emb_ = act(n * H);
+
+        // These stages run in order on the compute queue. Only their outputs above
+        // survive into the next stage, so their temporary buffers share one range.
+        const auto scratch = off;
+        xnorm_ = act(n * HC);
+        gate_ = act(n * HC);
+        lo_ = act(n * c_.hc_rank);
+        auto end = off;
+        off = scratch;
+        qkv_ = act(n * c_.conv_dim());
+        z_ = act(n * c_.lin_value_dim());
+        a_ = act(n * c_.lin_v_heads);
+        b_ = act(n * c_.lin_v_heads);
+        core_ = act(n * c_.lin_value_dim());
+        end = std::max(end, off);
+        off = scratch;
+        qg_ = act(n * c_.n_heads * c_.head_dim * 2);
+        kb_ = act(n * c_.n_kv_heads * c_.head_dim);
+        vb_ = act(n * c_.n_kv_heads * c_.head_dim);
+        qo_ = act(n * c_.n_heads * c_.head_dim);
+        att_ = act(n * c_.n_heads * c_.head_dim);
+        part_ = act(std::max<size_t>(ATT_PART_MAX, n) * c_.n_heads * (c_.head_dim + 2));
+        end = std::max(end, off);
+        off = scratch;
         if (ple_hist_) {
-            emb_ = act(n * H);
             pkey_ = act(n * HC);
             pval_ = act(n * H);
             pgated_ = act(n * HC);
             ppad_ = act((n + ple_hist_) * HC);
         }
-        return off;
+        if (gpu_.coop_i8()) {
+            end = std::max(end, off);
+            off = scratch;
+            // During MoE the attention, DeltaNet and PLE temporaries are idle.
+            const size_t values = n * std::max(H, TK * c_.moe_inter);
+            mmq_codes_ = bytes(values);
+            mmq_meta_ = bytes(values / 32 * 2 * sizeof(float));
+        }
+        return std::max(end, off);
     }
+    // Keep the old mappings until the larger set fits. A failed probe can retry a smaller chunk.
+    bool grow_prompt_buffers(int cap) {
+        if (cap <= host_cap_) return true;
+        const size_t rows = cap, H = c_.hidden;
+        const size_t n_qsa = std::count_if(qsa_slot_.begin(), qsa_slot_.end(), [](int s) { return s >= 0; });
+        struct Buffer {
+            Buf** slot;
+            size_t bytes;
+            Mem kind;
+            Buf* next = nullptr;
+        } buffers[] = {
+            {&hx_, rows * c_.hc_dim() * 4, Mem::HostUpload},
+            {&hemb_, rows * H * 4, Mem::HostUpload},
+            {&hsel_, rows * c_.top_k * 4, Mem::HostRead},
+            {&hxn_, std::min<size_t>(rows, NSMALL) * H * 4, Mem::HostRead},
+            {&hqsa_, std::max<size_t>(n_qsa * rows * H * 4, 256), Mem::HostRead},
+            {&hmask_, rows * mask_words_ * 4, Mem::HostUpload},
+        };
+        for (auto& b : buffers) {
+            b.next = gpu_.create(b.bytes, b.kind, true);
+            if (!b.next) {
+                for (auto& tmp : buffers) if (tmp.next) gpu_.destroy(tmp.next);
+                return false;
+            }
+        }
+        for (auto& b : buffers) {
+            if (*b.slot) gpu_.destroy(*b.slot);
+            *b.slot = b.next;
+        }
+        host_cap_ = cap;
+        return true;
+    }
+
     // (Re)allocates the activations; nothing may be recorded or running, and their contents are lost. The
     // VRAM comes out of the expert cache when the card has none left.
     void alloc_acts(int cap) {
@@ -831,7 +905,7 @@ private:
         VkDeviceSize need = (stream_[0] ? 0 : region) + (stream_[1] ? 0 : region);
         if (acts_cap_ < cap) need += layout_acts(nullptr, cap) - acts_->size;
         layout_acts(acts_, acts_cap_);  // the size query above moved the pointers
-        if (need > vram_left() + cache) return false;  // the caller tries a smaller chunk
+        if (need > vram_left() + cache || !grow_prompt_buffers(cap)) return false;  // the caller tries a smaller chunk
         borrowing_ = true;
         if (acts_cap_ < cap) alloc_acts(cap);
         for (Buf*& b : stream_) {
@@ -985,37 +1059,6 @@ private:
             stream_cv_.notify_all();
         }
         join();
-    }
-    // After a streamed trunk pass the draft block runs over the same tokens: its uncached experts go into the
-    // first region (free by now) in one piece, instead of the CPU computing them (3 s of 11 s for 6,957 tokens).
-    void stream_draft_layer() {
-        const int E = c_.n_experts, l = c_.n_layers;
-        const VkDeviceSize ss = L_[l].slot_size;
-        if (filling_) fills_landed();
-        std::vector<int> list;
-        for (int e = 0; e < E; e++) {
-            stream_idx_[l * E + e] = -1;
-            if (where_[l * E + e].first < 0) {
-                stream_idx_[l * E + e] = (int)list.size();
-                list.push_back(e);
-            }
-        }
-        if (list.empty() || list.size() * ss > stream_[0]->size) return;
-        std::vector<std::pair<Buf*, VkBufferCopy>> copies;
-        if (!xarena_.empty()) {
-            std::vector<VkBufferCopy> runs;
-            for (size_t i = 0; i < list.size(); i++) add_copy(runs, (VkDeviceSize)list[i] * ss, i * ss, ss);
-            for (const VkBufferCopy& r : runs) copies.push_back({stream_[0], r});
-            gpu_.aux_copies(xarena_[l], copies);
-        } else {
-            cpu_.parallel_for((int64_t)list.size(), [&](int64_t b, int64_t e) {
-                for (int64_t i = b; i < e; i++) write_expert(l * E + list[i], sstage_[0]->map + (size_t)i * ss);
-            }, 1);
-            copies.push_back({stream_[0], VkBufferCopy{0, 0, list.size() * ss}});
-            gpu_.aux_copies(sstage_[0], copies);
-        }
-        stream_bytes_ += list.size() * ss;
-        stream_mtp_ = true;
     }
     // The trunk has synced after routing layer l: everything of the layers before it has run.
     void stream_synced(int l) {
@@ -1173,11 +1216,16 @@ private:
 
     // Grows the K/V caches to hold `tokens` positions (doubling, up to the context limit). The VRAM comes out
     // of the expert cache when the card has none left. Call between passes: nothing may be recorded or running.
+    VkDeviceSize kv_layer_bytes(int cap) const {
+        const VkDeviceSize rows = (VkDeviceSize)cap * c_.n_kv_heads;
+        return gpu_.attn_i8() ? ((rows + 1) / 2) * 528 : rows * c_.head_dim * sizeof(uint16_t);
+    }
+
     void ensure_kv(int tokens) {
         if (tokens <= kv_cap_) return;
         const int cap = (int)std::min<int64_t>(max_ctx_, std::max<int64_t>(2ll * kv_cap_, tokens));
-        const VkDeviceSize per = (VkDeviceSize)c_.n_kv_heads * c_.head_dim * 2;
-        const VkDeviceSize size = (VkDeviceSize)n_kv_slots_ * cap * per;
+        const VkDeviceSize old_layer = kv_layer_bytes(kv_cap_), new_layer = kv_layer_bytes(cap);
+        const VkDeviceSize size = (VkDeviceSize)n_kv_slots_ * new_layer;
         Buf* nb[2] = {nullptr, nullptr};
         for (Buf*& b : nb) {
             while (vram_left() < size && release_expert_chunk()) {}
@@ -1186,8 +1234,8 @@ private:
         }
         gpu_.begin();
         for (int s = 0; s < n_kv_slots_; s++) {
-            gpu_.copy(kcache_, (VkDeviceSize)s * kv_cap_ * per, nb[0], (VkDeviceSize)s * cap * per, (VkDeviceSize)kv_cap_ * per);
-            gpu_.copy(vcache_, (VkDeviceSize)s * kv_cap_ * per, nb[1], (VkDeviceSize)s * cap * per, (VkDeviceSize)kv_cap_ * per);
+            gpu_.copy(kcache_, (VkDeviceSize)s * old_layer, nb[0], (VkDeviceSize)s * new_layer, old_layer);
+            gpu_.copy(vcache_, (VkDeviceSize)s * old_layer, nb[1], (VkDeviceSize)s * new_layer, old_layer);
         }
         gpu_.submit_wait();
         gpu_.destroy(kcache_);
@@ -1216,6 +1264,11 @@ private:
             const std::string gpref = gpu_.coop() ? "q4_gemm_coop_expert_" : "q4_gemm_expert_";
             g.gemm_up = gpref + cu + "_swiglu";
             g.gemm_down = gpref + cd;
+            if (gpu_.coop_i8()) {
+                g.mmq_up = std::string("mmq_expert_") + cu + "_swiglu";
+                g.mmq_up_packed = g.mmq_up + "_packed";
+                g.mmq_down = std::string("mmq_expert_") + cd;
+            }
             auto planar_w = [](const gq::GMat& m) { return (uint32_t)align256((VkDeviceSize)m.rows * m.cols); };
             const gq::GMat ga = W.ex_gate.slice(0), ua = W.ex_up.slice(0), da = W.ex_down.slice(0);
             VkDeviceSize o = 0;
@@ -1507,106 +1560,266 @@ private:
         gpu_.barrier();
     }
 
-    // snap: also store the recurrent state after every token but the last (speculative pass)
+    bool deltanet_mat(const GM& m, uint64_t x, uint64_t y, int n, const char* label, bool packed = false) {
+        // The routed expert intermediates are idle throughout the DeltaNet sublayer.
+        const uint64_t wbytes = (uint64_t)m.rows * m.cols * 2;
+        const uint64_t xbytes = (uint64_t)((n + 15) / 16 * 16) * m.cols * 2;
+        if (m.q6k || !gpu_.coop() || n < 512 || m.rows % 16 || m.cols % 32 ||
+            wbytes > (uint64_t)acts_cap_ * c_.top_k * c_.hidden * 4 ||
+            xbytes > (uint64_t)acts_cap_ * c_.top_k * c_.moe_inter * 4) {
+            mat(m, x, y, n, m.cols, 0, 0, label);
+            return false;
+        }
+        if (y == qx_x_) qx_valid_ = false;
+        struct Pack { uint64_t src, scales, dst; uint32_t rows, cols, stride; };
+        uint32_t rows = m.rows, cols = m.cols, tokens = n;
+        gpu_.barrier();
+        gpu_.dispatch(m.q8 ? "dense_tile_pack_q8" : "dense_tile_pack_f32",
+                      Pack{m.w.addr(), m.q8 ? m.s.addr() : 0, ey_.addr(), rows, cols, cols}, groups(cols, 64), groups(rows, 16));
+        // QKV, Z, alpha and beta read the same normalized hidden state.
+        if (!packed)
+            gpu_.dispatch("dense_tile_pack_f32", Pack{x, 0, act_.addr(), tokens, cols, cols}, groups(cols, 64), groups(tokens, 16));
+        gpu_.barrier();
+        struct Product { uint64_t w, x, y; uint32_t rows, cols, n; };
+        gpu_.dispatch("dense_coop_tile_gemm", Product{ey_.addr(), act_.addr(), y, rows, cols, tokens},
+                      groups(rows, 128), groups(tokens, 128), 1, label);
+        return true;
+    }
+
+    // snap also stores intermediate states for speculative verification.
     void deltanet(int l, int n, bool snap) {
         const GLayer& g = L_[l];
         const int s = slot_[l], H = c_.hidden;
-        mat(g.qkv, xn_.addr(), qkv_.addr(), n, H, 0, 0, "dn_qkv");
-        mat(g.z, xn_.addr(), z_.addr(), n, H, 0, 0, "dn_z");
-        mat(g.alpha, xn_.addr(), a_.addr(), n, H, 0, 0, "dn_alpha");
-        mat(g.beta, xn_.addr(), b_.addr(), n, H, 0, 0, "dn_beta");
+        bool packed = deltanet_mat(g.qkv, xn_.addr(), qkv_.addr(), n, "dn_qkv");
+        packed = deltanet_mat(g.z, xn_.addr(), z_.addr(), n, "dn_z", packed);
+        packed = deltanet_mat(g.alpha, xn_.addr(), a_.addr(), n, "dn_alpha", packed);
+        deltanet_mat(g.beta, xn_.addr(), b_.addr(), n, "dn_beta", packed);
         gpu_.barrier();
         const VkDeviceSize cs = (VkDeviceSize)(c_.conv_kernel - 1) * c_.conv_dim() * 4;
         PcConv pcc{qkv_.addr(), g.conv.addr(), conv_state_->addr + s * cs, (uint32_t)n, (uint32_t)c_.conv_dim(),
                    snap ? conv_snap_->addr + s * cs : 0, (uint32_t)conv_state_->size};
-        gpu_.dispatch(snap ? "conv1d_snap" : "conv1d", pcc, groups(c_.conv_dim(), 256));
-        gpu_.barrier();
         const VkDeviceSize rs = (VkDeviceSize)c_.lin_v_heads * c_.lin_k_dim * c_.lin_v_dim * 4;
         PcDelta pcd{qkv_.addr(), a_.addr(), b_.addr(), g.neg_a.addr(), g.dt_bias.addr(), rec_state_->addr + s * rs,
                     core_.addr(), (uint32_t)n, (uint32_t)c_.conv_dim(), (uint32_t)c_.lin_key_dim(),
                     (uint32_t)c_.lin_v_heads, (uint32_t)(c_.lin_v_heads / c_.lin_k_heads),
                     snap ? rec_snap_->addr + s * rs : 0, (uint32_t)rec_state_->size};
-        gpu_.dispatch(snap ? "deltanet_tiled_snap" : "deltanet_tiled", pcd, c_.lin_v_heads, c_.lin_v_dim / 16);
+        const bool prompt = !snap && n >= 512 && (uint64_t)n * c_.conv_dim() <= (uint64_t)acts_cap_ * c_.top_k * H;
+        if (prompt) {
+            struct Prepare { uint64_t raw, w, hist, dst, a, b, neg_a, bias; uint32_t n, kh, vh; };
+            uint32_t kh = c_.lin_k_heads, vh = c_.lin_v_heads;
+            gpu_.dispatch("dn_prompt_prepare", Prepare{pcc.data, pcc.w, pcc.state, ey_.addr(), pcd.a, pcd.b,
+                          g.neg_a.addr(), g.dt_bias.addr(), (uint32_t)n, kh, vh}, n, 2 * kh + vh);
+            gpu_.barrier();
+            gpu_.copy(qkv_.b, qkv_.off + (VkDeviceSize)(n - 3) * c_.conv_dim() * 4, conv_state_, s * cs, cs);
+            struct Rec { uint64_t prepared, a, b, state, out; uint32_t n, kh, vh; };
+            gpu_.dispatch("dn_prompt_recurrence", Rec{ey_.addr(), pcd.a, pcd.b, pcd.state, pcd.out, (uint32_t)n, kh, vh},
+                          vh, c_.lin_v_dim / 32);
+        } else {
+            gpu_.dispatch(snap ? "conv1d_snap" : "conv1d", pcc, groups(c_.conv_dim(), 256));
+            gpu_.barrier();
+            gpu_.dispatch(snap ? "deltanet_tiled_snap" : "deltanet_tiled", pcd, c_.lin_v_heads, c_.lin_v_dim / 16);
+        }
         gpu_.barrier();
         PcGatedNorm pcg{core_.addr(), z_.addr(), g.lnorm.addr(), (uint32_t)c_.lin_v_heads, c_.rms_eps};
         gpu_.dispatch("gated_norm_sigmoid", pcg, n, c_.lin_v_heads);
         gpu_.barrier();
         qx_valid_ = false;
-        mat(g.out, core_.addr(), mix_.addr(), n, c_.lin_value_dim(), 0, 0, "dn_out");
+        deltanet_mat(g.out, core_.addr(), mix_.addr(), n, "dn_out");
         gpu_.barrier();
     }
 
-    // Returns with a command buffer open; `deferred` collects the QSA layers whose keys the CPU caches after
-    // the pass (dense attention), the others sync here to get their selection mask.
-    void attention(int l, int n, int pos, std::vector<int>& deferred) {
+    void attention_qkv(const GLayer& g, int n, int pos, VkDeviceSize kv, bool kv_only) {
+        const int H = c_.hidden;
+        if (!kv_only) mat(g.q, xn_.addr(), qg_.addr(), n, H, 0, 0, "attn_q");
+        mat(g.k, xn_.addr(), kb_.addr(), n, H, 0, 0, "attn_k");
+        mat(g.v, xn_.addr(), vb_.addr(), n, H, 0, 0, "attn_v");
+        gpu_.barrier();
+        PcQkRope pr{qg_.addr(), kb_.addr(), vb_.addr(), qo_.addr(), kcache_->addr + kv, vcache_->addr + kv,
+                    g.qn.addr(), g.kn.addr(), rope_.addr(), (uint32_t)pos, kv_only ? 0u : (uint32_t)c_.n_heads,
+                    (uint32_t)c_.n_kv_heads, (uint32_t)c_.rope_dim, c_.rms_eps};
+        gpu_.dispatch(gpu_.attn_i8() ? "qk_norm_rope_kv8" : "qk_norm_rope_kv16", pr, n, pr.n_heads + c_.n_kv_heads);
+        gpu_.barrier();
+    }
+
+    struct QsaUpdate { int layer; bool projected; };
+    void finish_qsa_updates(const std::vector<QsaUpdate>& updates, int n, int pos) {
+        for (auto [layer, projected] : updates) {
+            const auto* host = reinterpret_cast<const float*>(hqsa_->map + (size_t)qsa_slot_[layer] * host_cap_ * c_.hidden * 4);
+            qsa_.update(layer, projected ? nullptr : host, n, pos, projected ? host : nullptr);
+        }
+    }
+
+    // Expert scratch is idle during attention. Pack all prior complete blocks and
+    // this chunk's keys there; the selected IDs replace them after scoring.
+    void select_prompt_blocks(int l, int n, int pos, VkDeviceSize history_offset) {
+        const GLayer& g = L_[l];
+        const uint32_t cr = w_.layers[l].compress, top = qsa_.top_blocks(l);
+        const uint32_t blocks = (pos + n) / cr, stride = groups(blocks, 16) * 16;
+        if (pos) std::memcpy(hqsa_->map + history_offset, qsa_.pooled_keys(l), (size_t)(pos / cr) * 128 * 4);
+        struct Prepare {
+            uint64_t q, k, prior, queries, keys, wq, wk, rope;
+            uint32_t pos, n, cr, rope_dim; float eps;
+        };
+        gpu_.dispatch("qsa_coop_prepare", Prepare{qg_.addr(), kb_.addr(), hqsa_->addr + history_offset,
+            qo_.addr(), act_.addr(), g.idx_q_norm.addr(), g.idx_k_norm.addr(), rope_.addr(),
+            (uint32_t)pos, (uint32_t)n, cr, (uint32_t)c_.rope_dim, c_.rms_eps},
+            groups(std::max((uint32_t)n, blocks), 16) * 16, 5);
+        gpu_.barrier();
+        struct Scores { uint64_t q, k, out; uint32_t pos, n, cr, stride; };
+        gpu_.dispatch("qsa_coop_scores", Scores{qo_.addr(), act_.addr(), ey_.addr(), (uint32_t)pos, (uint32_t)n, cr, stride},
+                      stride / 16, groups(n, 16));
+        gpu_.barrier();
+        struct Select { uint64_t scores, ids; uint32_t pos, cr, top, stride; };
+        gpu_.dispatch("qsa_coop_select", Select{ey_.addr(), act_.addr(), (uint32_t)pos, cr, top, stride}, n);
+        gpu_.barrier();
+    }
+    // Cache keys after submission for dense and GPU-selected attention. The CPU selector needs its inputs here.
+    void attention(int l, int n, int pos, std::vector<QsaUpdate>& deferred, bool kv_only = false) {
         const GLayer& g = L_[l];
         const int H = c_.hidden, AD = c_.n_heads * c_.head_dim;
-        const VkDeviceSize kv = (VkDeviceSize)slot_[l] * kv_cap_ * c_.n_kv_heads * c_.head_dim * 2;
-        bool masked = false;
+        const VkDeviceSize kv = (VkDeviceSize)slot_[l] * kv_layer_bytes(kv_cap_);
+        bool masked = false, qkv_started = false, selected_ids = false;
         if (qsa_slot_[l] >= 0) {
-            const VkDeviceSize ho = (VkDeviceSize)qsa_slot_[l] * NMAX * H * 4;
-            gpu_.copy(xn_.b, xn_.off, hqsa_, ho, (VkDeviceSize)n * H * 4);
-            if (qsa_.needs_select(l, pos, n)) {
+            const VkDeviceSize ho = (VkDeviceSize)qsa_slot_[l] * host_cap_ * H * 4;
+            const bool select = !kv_only && qsa_.needs_select(l, pos, n);
+            const int cr = w_.layers[l].compress, top = qsa_.top_blocks(l);
+            const uint64_t padded_blocks = groups((pos + n) / cr, 16) * 16;
+            const uint64_t cap = acts_cap_, work = cap * c_.top_k * c_.moe_inter;
+            selected_ids = select && n >= 2048 && pos % cr == 0 && g.idx_q_norm.b && top > 0 &&
+                           padded_blocks <= 65520 &&
+                           (uint64_t)n * top <= work && padded_blocks * 128 <= work &&
+                           (uint64_t)n * padded_blocks <= cap * c_.top_k * H &&
+                           (uint64_t)groups(n, 16) * 16 * 512 <= cap * AD &&
+                           ((uint64_t)n + pos / cr) * 128 <= (uint64_t)host_cap_ * H;
+            const bool projected = (selected_ids || project_qsa_) && select && n >= GEMM_MIN && g.idx_q.rows != 0;
+            const size_t key_count = (size_t)n * c_.idx_dim;
+            if (projected) {
+                mat(g.idx_k, xn_.addr(), kb_.addr(), n, H, 0, 0, "indexer_k");
+                mat(g.idx_q, xn_.addr(), qg_.addr(), n, H, 0, 0, "indexer_q");
+                gpu_.barrier();
+                gpu_.copy(kb_.b, kb_.off, hqsa_, ho, key_count * 4);
+                if (!selected_ids) gpu_.copy(qg_.b, qg_.off, hqsa_, ho + key_count * 4, key_count * c_.idx_heads * 4);
+            } else {
+                gpu_.copy(xn_.b, xn_.off, hqsa_, ho, (VkDeviceSize)n * H * 4);
+            }
+            if (selected_ids) {
+                select_prompt_blocks(l, n, pos, ho + key_count * 4);
+                deferred.push_back({l, true});
+            } else if (select) {
                 gpu_.barrier();
                 auto ta0 = std::chrono::steady_clock::now();
                 gpu_.submit_wait();
                 auto ta1 = std::chrono::steady_clock::now();
                 t_qwait_ += std::chrono::duration<double>(ta1 - ta0).count();
+                gpu_.begin();
+                qkv_started = projected || n >= 128;
+                if (qkv_started) {
+                    // These projections and KV writes do not read the attention mask.
+                    attention_qkv(g, n, pos, kv, false);
+                    gpu_.submit_chain();
+                }
                 // Work in ordinary memory: the mapped buffers are slow to read (the selection reads its
                 // input many times, and building the mask in place reads back write-combined memory).
-                qsa_x_.resize((size_t)n * H);
-                std::memcpy(qsa_x_.data(), hqsa_->map + ho, (size_t)n * H * 4);
-                const float* xn = qsa_x_.data();
+                const float* host = reinterpret_cast<const float*>(hqsa_->map + ho);
                 std::vector<std::vector<int>> blocks;
-                qsa_.update(l, xn, n, pos);
-                qsa_.select(l, xn, n, pos, blocks);
                 qsa_mask_.resize((size_t)n * mask_words_);
-                for (int t = 0; t < n; t++) {
-                    uint32_t* m = qsa_mask_.data() + (size_t)t * mask_words_;
-                    // no selection for this token: every complete block is visible
-                    std::fill(m, m + mask_words_, blocks[t].empty() ? 0xFFFFFFFFu : 0u);
-                    for (int b : blocks[t]) m[b >> 5] |= 1u << (b & 31);
+                if (projected) {
+                    qsa_.update(l, nullptr, n, pos, host);
+                    qsa_.select(l, nullptr, n, pos, blocks, host + key_count, qsa_mask_.data(), mask_words_);
+                } else {
+                    qsa_x_.assign(host, host + (size_t)n * H);
+                    qsa_.update(l, qsa_x_.data(), n, pos);
+                    qsa_.select(l, qsa_x_.data(), n, pos, blocks, nullptr, qsa_mask_.data(), mask_words_);
                 }
                 std::memcpy(hmask_->map, qsa_mask_.data(), qsa_mask_.size() * 4);
                 t_qsel_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta1).count();
-                gpu_.begin();
                 masked = true;
             } else {
-                deferred.push_back(l);
+                deferred.push_back({l, false});
             }
         }
-        mat(g.q, xn_.addr(), qg_.addr(), n, H, 0, 0, "attn_q");
-        mat(g.k, xn_.addr(), kb_.addr(), n, H, 0, 0, "attn_k");
-        mat(g.v, xn_.addr(), vb_.addr(), n, H, 0, 0, "attn_v");
+        if (!qkv_started) attention_qkv(g, n, pos, kv, kv_only);
+        if (kv_only) return;
+        const bool dense_i8 = gpu_.attn_i8() && !masked && n >= 128 && c_.n_heads % c_.n_kv_heads == 0 &&
+                              c_.n_heads / c_.n_kv_heads <= 16;
+        if (selected_ids || dense_i8) {
+            struct SparseAttention {
+                uint64_t q, k, v, gate, output, ids; uint32_t pos, heads, kv_heads, cr, top; float scale;
+            };
+            gpu_.dispatch(gpu_.attn_i8() ? "attention_coop_selected_i8" : "attention_coop_selected",
+                SparseAttention{qo_.addr(), kcache_->addr + kv, vcache_->addr + kv,
+                qg_.addr(), att_.addr(), act_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads, (uint32_t)c_.n_kv_heads,
+                selected_ids ? (uint32_t)w_.layers[l].compress : 1u, selected_ids ? (uint32_t)qsa_.top_blocks(l) : 0u, 1.f / std::sqrt((float)c_.head_dim)}, n, c_.n_kv_heads);
+        } else attention_result(n, pos, kv, masked ? w_.layers[l].compress : 0);
         gpu_.barrier();
-        PcQkRope pr{qg_.addr(), kb_.addr(), vb_.addr(), qo_.addr(), kcache_->addr + kv, vcache_->addr + kv,
-                    g.qn.addr(), g.kn.addr(), rope_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads,
-                    (uint32_t)c_.n_kv_heads, (uint32_t)c_.rope_dim, c_.rms_eps};
-        gpu_.dispatch("qk_norm_rope_kv16", pr, n, c_.n_heads + c_.n_kv_heads);
+        qx_valid_ = false;
+        mat(g.o, att_.addr(), mix_.addr(), n, AD, 0, 0, "attn_o");
         gpu_.barrier();
+    }
+
+    void attention_result(int n, int pos, VkDeviceSize kv, int compress) {
+        const int tiled = gpu_.coop() && !gpu_.attn_i8() && n >= 128 && pos % 16 == 0 ? n / 16 * 16 : 0;
+        const float scale = 1.0f / std::sqrt((float)c_.head_dim);
+        if (tiled) {
+            struct PrefillPC {
+                uint64_t q, k, v, gate, output, mask;
+                uint32_t pos, heads, kv_heads, cr, mask_words;
+                float scale;
+            } pc{qo_.addr(), kcache_->addr + kv, vcache_->addr + kv, qg_.addr(), att_.addr(), hmask_->addr,
+                 (uint32_t)pos, (uint32_t)c_.n_heads, (uint32_t)c_.n_kv_heads, (uint32_t)compress, (uint32_t)mask_words_, scale};
+            gpu_.dispatch("attention_coop_prefill", pc, tiled / 16, c_.n_heads);
+            pos += tiled;
+            n -= tiled;
+            if (!n) return;
+        }
+        const VkDeviceSize offset = (VkDeviceSize)tiled * c_.n_heads * c_.head_dim * 4;
         // split-K over keys: many splits when few tokens (decode), few when the batch is already wide
         const int maxlen = pos + n;
         int splits = n <= NT ? (maxlen + 255) / 256 : (maxlen + 1023) / 1024;
         splits = std::max(1, std::min(splits, std::min(64, ATT_PART_MAX / n)));
         const int chunk = (maxlen + splits - 1) / splits;
-        const float scale = 1.0f / std::sqrt((float)c_.head_dim);
-        if (masked) {
-            PcAttnQsa pa{qo_.addr(), kcache_->addr + kv, vcache_->addr + kv, part_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads,
-                         (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits, scale, hmask_->addr,
-                         (uint32_t)w_.layers[l].compress, (uint32_t)mask_words_};
-            gpu_.dispatch("attention_qsa_kv16", pa, n, c_.n_heads, splits);
+        if (compress) {
+            PcAttnQsa pa{qo_.addr() + offset, kcache_->addr + kv, vcache_->addr + kv, part_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads,
+                         (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits, scale, hmask_->addr + (VkDeviceSize)tiled * mask_words_ * 4,
+                         (uint32_t)compress, (uint32_t)mask_words_};
+            gpu_.dispatch(gpu_.attn_i8() ? "attention_qsa_kv8" : "attention_qsa_kv16", pa, n, c_.n_heads, splits);
         } else {
-            PcAttn pa{qo_.addr(), kcache_->addr + kv, vcache_->addr + kv, part_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads,
+            PcAttn pa{qo_.addr() + offset, kcache_->addr + kv, vcache_->addr + kv, part_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads,
                       (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits, scale};
-            gpu_.dispatch("attention_kv16", pa, n, c_.n_heads, splits);
+            gpu_.dispatch(gpu_.attn_i8() ? "attention_kv8" : "attention_kv16", pa, n, c_.n_heads, splits);
         }
         gpu_.barrier();
-        PcAttnCombine pc{part_.addr(), qg_.addr(), att_.addr(), (uint32_t)c_.n_heads, (uint32_t)splits};
+        PcAttnCombine pc{part_.addr(), qg_.addr() + 2 * offset, att_.addr() + offset, (uint32_t)c_.n_heads, (uint32_t)splits};
         gpu_.dispatch("attn_combine", pc, n, c_.n_heads);
-        gpu_.barrier();
-        qx_valid_ = false;
-        mat(g.o, att_.addr(), mix_.addr(), n, AD, 0, 0, "attn_o");
-        gpu_.barrier();
+    }
+
+    // In the packed path, ey_ holds the quantized, expert-ordered gate input. The gate
+    // writes the down input in act_, with one FP32 scale and scaled sum per 32 codes.
+    void dispatch_mmq(const std::string& pipeline, const PcExpert& p, uint32_t n, uint32_t entries,
+                      bool packed = false) {
+        const bool gate = p.x_mode == 0;
+        uint64_t codes = mmq_codes_.addr(), meta = mmq_meta_.addr();
+        if (packed) {
+            codes = gate ? ey_.addr() : act_.addr();
+            meta = codes + (uint64_t)n * p.cols * (gate ? c_.top_k : 1);
+        }
+        if (!packed || gate) {
+            const uint32_t blocks = n * (p.cols / 32);
+            const uint32_t tiles = groups(blocks, 8), width = std::min(65535u, tiles);
+            struct Quant { uint64_t x, codes, meta; uint32_t blocks, cols, top, pad; uint64_t routes; };
+            gpu_.dispatch(packed ? "mmq_pack_routes" : "mmq_quant",
+                          Quant{p.x, codes, meta, blocks, p.cols, (uint32_t)c_.top_k, 0, htab_->addr + htab_comb_},
+                          width, groups(tiles, width));
+            gpu_.barrier();
+        }
+        struct Product {
+            uint64_t table, toks, x, meta, y;
+            uint32_t woff1, soff1, woff2, soff2, rows, cols;
+            uint64_t out_meta;
+        };
+        const uint64_t out_meta = packed && gate ? p.y + (uint64_t)n * c_.top_k * p.rows : 0;
+        gpu_.dispatch(pipeline.c_str(), Product{p.table, p.toks, codes, meta, p.y,
+                      p.woff1, p.soff1, p.woff2, p.soff2, p.rows, p.cols, out_meta}, p.rows / 64, entries);
     }
 
     // Routed experts of layer l. Syncs once after routing: the GPU runs the experts it has cached while the CPU
@@ -1621,17 +1834,17 @@ private:
         gpu_.dispatch("moe_route", pr, n);
         gpu_.barrier();
         gpu_.copy(sel_.b, sel_.off, hsel_, 0, (VkDeviceSize)n * TK * 4);
-        gpu_.copy(xn_.b, xn_.off, hxn_, 0, (VkDeviceSize)n * H * 4);
+        // Streamed layers finish pending cache fills before routing and execute every expert on the GPU.
+        if (!stream_on_)
+            gpu_.copy(xn_.b, xn_.off, hxn_, 0, (VkDeviceSize)n * H * 4);
         gpu_.barrier();
         auto tp0 = std::chrono::steady_clock::now();
         if (moe_end_.time_since_epoch().count()) t_rec_ += std::chrono::duration<double>(tp0 - moe_end_).count();
         gpu_.submit_wait();
         auto tp1 = std::chrono::steady_clock::now();
-        // the uncached experts of this layer are streamed: a trunk layer of a streamed pass, or the draft block
-        // catching up on such a pass (stream_draft_layer)
-        const bool st = stream_on_ ? l < c_.n_layers : stream_mtp_ && l == c_.n_layers;
-        if (stream_on_ && st) stream_synced(l);
-        const uint64_t sbase = st ? stream_[stream_on_ ? l & 1 : 0]->addr : 0;
+        const bool st = stream_on_;
+        if (st) stream_synced(l);
+        const uint64_t sbase = st ? stream_[l & 1]->addr : 0;
         if (filling_) {
             if (fill_job_.valid() && fill_repacked_.load(std::memory_order_acquire)) {
                 fill_job_.get();
@@ -1760,7 +1973,8 @@ private:
             }
         }
         const uint32_t gpu_rows = row;
-        if (stream_on_ && st) stream_wait(l);
+        const bool packed = pack_routes_ && gemm && st && gpu_rows == (uint32_t)n * TK && !g.mmq_up.empty();
+        if (st) stream_wait(l);
         auto tq1 = std::chrono::steady_clock::now();
 
         // GPU: shared expert + cached routed experts, submitted right away via submit_chain() so they run
@@ -1776,7 +1990,8 @@ private:
             const uint64_t tab = htab_->addr, tk = htab_->addr + htab_toks_;
             PcExpert pu{tab, tk, xn_.addr(), act_.addr(), 0, g.s_gate, g.off_up, g.s_up, (uint32_t)I, (uint32_t)H,
                         (uint32_t)H, (uint32_t)I, 0};
-            gpu_.dispatch((gemm ? g.gemm_up : g.pipe_up).c_str(), pu, groups(I, rpw), ne);
+            if (gemm && st && !g.mmq_up.empty()) dispatch_mmq(packed ? g.mmq_up_packed : g.mmq_up, pu, n, ne, packed);
+            else gpu_.dispatch((gemm ? g.gemm_up : g.pipe_up).c_str(), pu, groups(I, rpw), ne);
         }
         gpu_.barrier();
         qx_valid_ = false;
@@ -1785,7 +2000,8 @@ private:
             const uint64_t tab = htab_->addr, tk = htab_->addr + htab_toks_;
             PcExpert pd{tab, tk, act_.addr(), ey_.addr(), g.off_down, g.s_down, 0, 0, (uint32_t)H, (uint32_t)I,
                         (uint32_t)I, (uint32_t)H, 1};
-            gpu_.dispatch((gemm ? g.gemm_down : g.pipe_down).c_str(), pd, groups(H, rpw), ne);
+            if (gemm && st && !g.mmq_down.empty()) dispatch_mmq(g.mmq_down, pd, gpu_rows, ne, packed);
+            else gpu_.dispatch((gemm ? g.gemm_down : g.pipe_down).c_str(), pd, groups(H, rpw), ne);
         }
         gpu_.barrier();
         gpu_.submit_chain();
@@ -1984,7 +2200,7 @@ private:
         gpu_.copy(hx_, 0, x_.b, x_.off, (VkDeviceSize)n * HC * 4);
         if (ple_hist_) gpu_.copy(hemb_, 0, emb_.b, emb_.off, (VkDeviceSize)n * H * 4);
         gpu_.barrier();
-        std::vector<int> deferred;
+        std::vector<QsaUpdate> deferred;
         for (int l = 0; l < c_.n_layers; l++) {
             const GLayer& g = L_[l];
             if (w_.layers[l].ple) ple(l, n);
@@ -2008,8 +2224,7 @@ private:
         if (stream) stream_end();
         if (logits) std::memcpy(logits, hlog_->map, (size_t)c_.vocab * 4 * n_out);
         auto tu0 = std::chrono::steady_clock::now();
-        for (int l : deferred)
-            qsa_.update(l, (const float*)(hqsa_->map + (size_t)qsa_slot_[l] * NMAX * H * 4), n, pos_);
+        finish_qsa_updates(deferred, n, pos_);
         t_qupd_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tu0).count();
         pos_ += n;
     }
@@ -2019,7 +2234,8 @@ private:
     // last trunk pass (x_); otherwise (a further draft step, n == 1) the block's own previous output. commit:
     // row n-1 of the trunk pass becomes the new pending row. logits: of the last row (the token after toks[n-1]).
     // x_off: the rows are a part of a longer trunk pass, starting at its row x_off.
-    void mtp_run(const int* toks, int n, int p0, float* logits, bool from_trunk, bool commit, int x_off = 0) {
+    void mtp_run(const int* toks, int n, int p0, float* logits, bool from_trunk, bool commit, int x_off = 0,
+                 bool streamed_prefill = false) {
         if (filling_) fills_landed();
         ensure_kv(std::min(max_ctx_, p0 + n + 1));
         const int H = c_.hidden, HC = c_.hc_dim(), l = c_.n_layers;
@@ -2052,11 +2268,18 @@ private:
         qx_valid_ = false;
         mat(mtp_eh_, mcat_.addr(), mx_.addr(), n * c_.hc, 2 * H, 0, 0, "mtp_eh");
         gpu_.barrier();
-        std::vector<int> deferred;
+        std::vector<QsaUpdate> deferred;
+        // During bulk draft catch-up only K/V and the indexer's keys survive this call.
+        const bool cache_only = streamed_prefill && n > NT;
+        const auto previous_inject = inj_cur_;
         hc_mix(g.hc_attn, mx_.addr(), n);
-        attention(l, n, p0, deferred);
-        hc_mix(g.hc_ffn, mx_.addr(), n, true);
-        moe(l, n, mx_.addr());
+        attention(l, n, p0, deferred, cache_only);
+        if (cache_only) {
+            inj_cur_ = previous_inject;  // keep the two-mixer scratch-buffer rotation
+        } else {
+            hc_mix(g.hc_ffn, mx_.addr(), n, true);
+            moe(l, n, mx_.addr());
+        }
         if (logits) {
             hc_mix(mtp_head_, mx_.addr() + (uint64_t)(n - 1) * HC * 4, 1);
             mat(output_, xn_.addr(), logits_.addr(), 1, H, 0, 0, "mtp_head");
@@ -2066,8 +2289,7 @@ private:
         gpu_.barrier();
         gpu_.submit_wait();
         if (logits) std::memcpy(logits, hlog_->map, (size_t)c_.vocab * 4);
-        for (int dl : deferred)
-            qsa_.update(dl, (const float*)(hqsa_->map + (size_t)qsa_slot_[dl] * NMAX * H * 4), n, p0);
+        finish_qsa_updates(deferred, n, p0);
     }
 };
 

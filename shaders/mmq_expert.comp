@@ -1,0 +1,226 @@
+#version 460
+#include "common.glsl"
+#include "q4_codec.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#ifdef PACKED_INPUT
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "mmq_quant.glsl"
+#endif
+
+// One workgroup multiplies 64 output rows by up to 64 routed tokens.
+// Each integer MMA consumes exactly one activation quantization block.
+layout(local_size_x = 256) in;
+struct Entry {
+    uint64_t base;
+    uint start, count;
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Table { Entry e[]; };
+layout(push_constant) uniform PC {
+    uint64_t table, toks, x, meta, y;
+    uint woff1, soff1, woff2, soff2, rows, cols;
+#ifdef PACKED_INPUT
+    uint64_t outMeta;
+#endif
+}
+pc;
+#define A coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA>
+#define B coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB>
+#define IC coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define FC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ROW gl_CooperativeMatrixLayoutRowMajor
+#define COL gl_CooperativeMatrixLayoutColumnMajor
+
+shared uint w1[4 * 64 * 8];
+shared float ws1[4 * 64], wo1[4 * 64];
+shared uint xcodes[4 * 64 * 8];
+shared float xs[4 * 64], xsum[4 * 64];
+#ifdef SWIGLU
+shared uint w2[4 * 64 * 8];
+shared float ws2[4 * 64], wo2[4 * 64];
+#endif
+shared float tail[8 * 256];
+
+// Q6_K uses two independent signed scales per activation block.
+#ifdef C_Q6K
+const uint groupsPerBlock = 2u;
+#else
+const uint groupsPerBlock = 1u;
+#endif
+
+uint weightWord(uint64_t weights, uint64_t scales, uint row, uint group, uint word, out vec2 dm) {
+    U32 w = U32(weights);
+    uint k = group / groupsPerBlock, block = row * (pc.cols / 32u) + k;
+#if defined(C_Q8)
+    dm = vec2(F32(scales).v[block], 0.0);
+    return w.v[block * 8u + word];
+#elif defined(C_Q6K)
+    uint halfBlock = group % 2u, j = k % 8u, h = j / 4u, quarter = j % 4u;
+    uint base = (block / 8u) * 53u, si = 2u * j + halfBlock;
+    uint sc = w.v[base + 1u + si / 4u];
+    dm = vec2(unpackHalf2x16(w.v[base]).x * float(bitfieldExtract(int(sc), int(si % 4u) * 8, 8)), 0.0);
+    if (word / 4u != halfBlock)
+        return 0u;
+    uint lo = w.v[base + 5u + h * 16u + (quarter % 2u) * 8u + word];
+    uint hi = w.v[base + 37u + h * 8u + word];
+    uint u = ((lo >> ((quarter / 2u) * 4u)) & 0x0f0f0f0fu) | (((hi >> (quarter * 2u)) & 0x03030303u) << 4u);
+    return ((u | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+#elif defined(C_Q51)
+    uint base = block * 6u;
+    dm = unpackHalf2x16(w.v[base]);
+    uint lo = (w.v[base + 2u + (word & 3u)] >> ((word >> 2u) * 4u)) & 0x0f0f0f0fu;
+    uint h = (w.v[base + 1u] >> (word * 4u)) & 15u;
+    return lo | ((h & 1u) << 4u) | ((h & 2u) << 11u) | ((h & 4u) << 18u) | ((h & 8u) << 25u);
+#else
+#ifdef C_Q5K
+    const uint words = 44u, qs = 12u;
+#else
+    const uint words = 36u, qs = 4u;
+#endif
+    uint base = (block >> 3u) * words, j = k & 7u;
+    uvec2 sm = scale_min(uvec3(w.v[base + 1u], w.v[base + 2u], w.v[base + 3u]), j);
+    dm = unpackHalf2x16(w.v[base]) * vec2(float(sm.x), -float(sm.y));
+    uint lo = (w.v[base + qs + (j >> 1u) * 8u + word] >> ((j & 1u) * 4u)) & 0x0f0f0f0fu;
+#ifdef C_Q5K
+    lo |= ((w.v[base + 4u + word] >> j) & 0x01010101u) << 4u;
+#endif
+    return lo;
+#endif
+}
+
+void main() {
+    Entry e = Table(pc.table).e[gl_WorkGroupID.y];
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint row0 = gl_WorkGroupID.x * 64u, rb = (sg / 2u) * 16u, tb = (sg % 2u) * 32u;
+    FC out1[2];
+#ifdef SWIGLU
+    FC out2[2];
+#endif
+    [[unroll]] for (int j = 0; j < 2; ++j) {
+        out1[j] = FC(0.0);
+#ifdef SWIGLU
+        out2[j] = FC(0.0);
+#endif
+    }
+    const uint blocks = pc.cols / 32u, steps = blocks * groupsPerBlock;
+    // Stage four consecutive K blocks at a time. Threads reading the same
+    // native super-block share cache lines, and the four MMAs need one barrier.
+    for (uint base = 0; base < steps; base += 4u) {
+        for (uint item = tid; item < 4u * 64u * 4u; item += 256u) {
+            uint local = item / 16u, sub = (item / 4u) % 4u, word = (item % 4u) * 2u;
+            uint k = base + sub;
+            if (k >= steps)
+                continue;
+            uint slot = sub * 64u + local, at = slot * 8u + word;
+            uint token = e.start + min(local, e.count - 1u);
+#if defined(SWIGLU) && !defined(PACKED_INPUT)
+            token = U32(pc.toks).v[token];
+#endif
+            uint block = token * blocks + k / groupsPerBlock;
+            uvec2 x = U2(pc.x).v[block * 4u + word / 2u];
+            xcodes[at] = x.x;
+            xcodes[at + 1u] = x.y;
+            vec2 dm;
+            [[unroll]] for (uint i = 0; i < 2u; ++i)
+                w1[at + i] = weightWord(e.base + pc.woff1, e.base + pc.soff1, row0 + local, k, word + i, dm);
+            if (word == 0u) {
+                ws1[slot] = dm.x;
+                wo1[slot] = dm.y;
+                xs[slot] = F32(pc.meta).v[block * 2u];
+                xsum[slot] = F32(pc.meta).v[block * 2u + 1u];
+            }
+#ifdef SWIGLU
+            [[unroll]] for (uint i = 0; i < 2u; ++i)
+                w2[at + i] = weightWord(e.base + pc.woff2, e.base + pc.soff2, row0 + local, k, word + i, dm);
+            if (word == 0u) {
+                ws2[slot] = dm.x;
+                wo2[slot] = dm.y;
+            }
+#endif
+        }
+        barrier();
+        // Fixed loop bounds let the driver specialize fragment loads for each K block.
+        [[unroll]] for (uint sub = 0; sub < 4u; ++sub) {
+            if (base + sub >= steps)
+                break;
+            uint wr = sub * 64u + rb;
+            A a;
+            coopMatLoad(a, w1, wr * 8u, 8u, ROW);
+            FC d, m;
+            coopMatLoad(d, ws1, wr, 0u, COL);
+            coopMatLoad(m, wo1, wr, 0u, COL);
+#ifdef SWIGLU
+            A a2;
+            coopMatLoad(a2, w2, wr * 8u, 8u, ROW);
+            FC d2, m2;
+            coopMatLoad(d2, ws2, wr, 0u, COL);
+            coopMatLoad(m2, wo2, wr, 0u, COL);
+#endif
+            [[unroll]] for (uint j = 0; j < 2u; ++j) {
+                if (tb + j * 16u >= e.count)
+                    break;
+                B b;
+                FC dx, sx;
+                uint t = sub * 64u + tb + j * 16u;
+                coopMatLoad(b, xcodes, t * 8u, 8u, COL);
+                coopMatLoad(dx, xs, t, 0u, ROW);
+                coopMatLoad(sx, xsum, t, 0u, ROW);
+                IC dot1 = coopMatMulAdd(a, b, IC(0));
+                out1[j] += FC(dot1) * d * dx + m * sx;
+#ifdef SWIGLU
+                IC dot2 = coopMatMulAdd(a2, b, IC(0));
+                out2[j] += FC(dot2) * d2 * dx + m2 * sx;
+#endif
+            }
+        }
+        barrier();
+    }
+#ifdef PACKED_INPUT
+    // Quantize the intermediate while the gate/up result is still on chip.
+    // Each pass lays out 32 token columns across all 64 output features in tail.
+    [[unroll]] for (uint j = 0; j < 2u; ++j) {
+        if (tb + j * 16u < e.count) {
+            for (int i = 0; i < out1[j].length(); ++i)
+                out1[j][i] = silu(out1[j][i]) * out2[j][i];
+            coopMatStore(out1[j], tail, (sg % 2u) * 16u * 64u + rb, 64u, COL);
+        }
+        barrier();
+        for (uint column = sg; column < 32u; column += 8u) {
+            uint token = (column / 16u) * 32u + j * 16u + column % 16u;
+            if (token >= e.count) continue;
+            [[unroll]] for (uint halfRow = 0; halfRow < 2u; ++halfRow) {
+                uint block = (e.start + token) * (pc.rows / 32u) + row0 / 32u + halfRow;
+                float scale, scaledSum;
+                uint word = quantWord(tail[column * 64u + halfRow * 32u + lane], scale, scaledSum);
+                if (lane % 4u == 0u) U32W(pc.y).v[block * 8u + lane / 4u] = word;
+                if (lane == 0u) {
+                    F32(pc.outMeta).v[block * 2u] = scale;
+                    F32(pc.outMeta).v[block * 2u + 1u] = scaledSum;
+                }
+            }
+        }
+        barrier();
+    }
+#else
+    [[unroll]] for (uint j = 0; j < 2u; ++j) {
+        uint t = tb + j * 16u;
+        if (t >= e.count)
+            continue;
+#ifdef SWIGLU
+        for (int i = 0; i < out1[j].length(); ++i)
+            out1[j][i] = silu(out1[j][i]) * out2[j][i];
+#endif
+        uint dst = (e.start + t) * pc.rows + row0 + rb;
+        if (t + 16u <= e.count) {
+            coopMatStore(out1[j], F32(pc.y).v, dst, pc.rows, COL);
+        } else {
+            coopMatStore(out1[j], tail, sg * 256u, 16u, COL);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint i = lane; i < (e.count - t) * 16u; i += 32u)
+                F32(pc.y).v[dst + (i / 16u) * pc.rows + i % 16u] = tail[sg * 256u + i];
+        }
+    }
+#endif
+}
