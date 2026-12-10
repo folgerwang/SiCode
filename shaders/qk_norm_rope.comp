@@ -22,6 +22,23 @@ shared float sh[D];
 shared float sk[D];
 #endif
 shared float red[8];
+#ifdef KV_BITS
+#include "kv_quant.glsl"
+#extension GL_KHR_shader_subgroup_shuffle : require
+void writeGroup(uint64_t dst, uint group, float x) {
+    float lo = subgroupMin(x), hi = subgroupMax(x);
+    float stepSize = (hi - lo) / float(KV_LEVELS);
+    uint q = stepSize > 0.0 ? uint(clamp(roundEven((x - lo) / stepSize), 0.0, float(KV_LEVELS))) : 0u;
+    uint lane = gl_SubgroupInvocationID;
+    uint base = group * KV_WORDS;
+    if (lane == 0u) U32W(dst).v[base] = packHalf2x16(vec2(stepSize, lo));
+    const uint perWord = 32u / KV_BITS;
+    uint word = q;
+    [[unroll]] for (uint i = 1; i < perWord; i++)
+        word |= subgroupShuffleXor(q, i) << (i * KV_BITS);
+    if (lane % perWord == 0u) U32W(dst).v[base + 1u + lane / perWord] = word;
+}
+#endif
 
 void main() {
     const uint t = gl_WorkGroupID.x, hh = gl_WorkGroupID.y, d = gl_LocalInvocationID.x;
@@ -44,7 +61,18 @@ void main() {
         const float c = rp.v[2u * i], s = rp.v[2u * i + 1u];
         y = d < half_ ? sh[d] * c - sh[d + half_] * s : sh[d] * c + sh[i] * s;
     }
-#ifdef KV16
+#ifdef KV_BITS
+    if (is_q) {
+        F32(pc.q_out).v[(t * pc.n_heads + h) * D + d] = y;
+    } else {
+        uint block = p / pc.kv_blk, entry = U32(pc.blk_table).v[block];
+        bool host = (entry & 0x80000000u) != 0u;
+        uint phys = (host ? block : entry) * pc.kv_blk + p % pc.kv_blk;
+        uint group = (phys * pc.n_kv + h) * 8u + d / 32u;
+        writeGroup(host ? pc.hkcache : pc.kcache, group, y);
+        writeGroup(host ? pc.hvcache : pc.vcache, group, F32(pc.v).v[(t * pc.n_kv + h) * D + d]);
+    }
+#elif defined(KV16)
     sk[d] = y;
     barrier();
     if (is_q) {

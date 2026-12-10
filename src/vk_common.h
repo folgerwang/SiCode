@@ -118,7 +118,8 @@ public:
         qf2.pNext = &q12;
         vkGetPhysicalDeviceFeatures2(phys_, &qf2);
         dp4a_ = q13.shaderIntegerDotProduct == VK_TRUE;
-        if (has_coop_ext && cmf.cooperativeMatrix && q12.shaderFloat16 && !std::getenv("QW_NO_COOP")) {
+        if (has_coop_ext && cmf.cooperativeMatrix && q12.shaderFloat16 && q12.vulkanMemoryModel &&
+            q12.vulkanMemoryModelDeviceScope && !std::getenv("QW_NO_COOP")) {
             auto getp = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(
                 instance_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
             uint32_t nc = 0;
@@ -159,6 +160,8 @@ public:
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
         f12.bufferDeviceAddress = VK_TRUE;
         f12.shaderFloat16 = coop_ ? VK_TRUE : VK_FALSE;
+        f12.vulkanMemoryModel = coop_ ? VK_TRUE : VK_FALSE;
+        f12.vulkanMemoryModelDeviceScope = coop_ ? VK_TRUE : VK_FALSE;
         f12.pNext = &f13;
         VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         f2.features.shaderInt64 = VK_TRUE;

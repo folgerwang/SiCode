@@ -148,6 +148,13 @@ if(QW_VULKAN)
         "attention_coop_selected_paged|attention_prefill.comp|-DSELECTED -DPAGED_KV"
         "attention_qsa_kv16|attention.comp|-DQSA -DKV16"
         "attention_qsa_kv16_paged|attention.comp|-DQSA -DKV16 -DPAGED_KV")
+    foreach(bits 4 8)
+        list(APPEND QW_SHADERS
+            "qk_norm_rope_kv${bits}_paged|qk_norm_rope.comp|-DKV_BITS=${bits} -DPAGED_KV"
+            "attention_kv${bits}_paged|attention.comp|-DKV_BITS=${bits} -DPAGED_KV"
+            "attention_qsa_kv${bits}_paged|attention.comp|-DKV_BITS=${bits} -DPAGED_KV -DQSA"
+            "kv_expand_${bits}|kv_expand.comp|-DKV_BITS=${bits}")
+    endforeach()
     set(spv_files "")
     set(spv_args "")
     file(GLOB shader_deps ${CMAKE_SOURCE_DIR}/shaders/*)
@@ -175,6 +182,10 @@ if(QW_VULKAN)
     target_include_directories(qwen PRIVATE ${CMAKE_BINARY_DIR}/gen)
     target_compile_definitions(qwen PRIVATE QW_VULKAN=1)
     target_link_libraries(qwen PRIVATE Vulkan::Vulkan)
+
+    add_executable(kv_codec_test EXCLUDE_FROM_ALL tests/kv_codec_test.cpp ${CMAKE_BINARY_DIR}/gen/shaders_spv.h)
+    target_include_directories(kv_codec_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+    target_link_libraries(kv_codec_test PRIVATE Vulkan::Vulkan)
 endif()
 
 if(QW_CUDA)

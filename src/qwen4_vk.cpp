@@ -37,6 +37,7 @@
 #include "qwen4.h"
 #include "qwen4_qsa.h"
 #include "vk_common.h"
+#include "vk_paged_kv.h"
 
 #if defined(__AVX512F__) || defined(__F16C__)
 #include <immintrin.h>
@@ -84,11 +85,8 @@ struct PcConv { uint64_t data, w, state; uint32_t n, channels; uint64_t snap; ui
 struct PcDelta { uint64_t qkv, a, b, neg_a, dt_bias, state, out; uint32_t n, conv_dim, key_dim, n_v_heads, ratio; uint64_t snap; uint32_t snap_stride; };
 struct PcGatedNorm { uint64_t o, z, w; uint32_t n_heads; float eps; };
 struct PcQkRope { uint64_t qg, k, v, q_out, kcache, vcache, qn, kn, rope; uint32_t pos, n_heads, n_kv, rope_dim; float eps; };
-struct PcQkRopePaged { uint64_t qg, k, v, q_out, kcache, vcache, qn, kn, rope; uint32_t pos, n_heads, n_kv, rope_dim; float eps; uint32_t kv_blk; uint64_t hkcache, hvcache, blk_table; };
 struct PcAttn { uint64_t q, kcache, vcache, part; uint32_t pos, n_heads, n_kv, chunk, n_split; float scale; };
-struct PcAttnPaged { uint64_t q, kcache, vcache, part; uint32_t pos, n_heads, n_kv, chunk, n_split; float scale; uint64_t hkcache, hvcache, blk_table; uint32_t kv_blk; };
 struct PcAttnQsa { uint64_t q, kcache, vcache, part; uint32_t pos, n_heads, n_kv, chunk, n_split; float scale; uint64_t mask; uint32_t cr, mask_words; };
-struct PcAttnQsaPaged { uint64_t q, kcache, vcache, part; uint32_t pos, n_heads, n_kv, chunk, n_split; float scale; uint64_t mask; uint32_t cr, mask_words; uint64_t hkcache, hvcache, blk_table; uint32_t kv_blk; };
 struct PcAttnCombine { uint64_t part, qg, out; uint32_t n_heads, n_split; };
 struct PcRoute { uint64_t logits, sel, selw; uint32_t n_experts, top_k; };
 struct PcGroup { uint64_t sel, selw, loc, entries, toks, comb, args; uint32_t n_sel, top_k, n_experts, chunk, gx_up, gx_down; };
@@ -509,6 +507,9 @@ private:
         std::vector<uint8_t> slot_dirty;    // [vram_blks] -> 1 if VRAM newer than host RAM
         std::vector<uint32_t> blk_to_ent;   // [max_blks]  -> vram slot or KV_HOST_BIT
     };
+    struct KvKernels { const char *write, *dense, *masked, *expand; };
+    KvKernels kv_kernels_{"qk_norm_rope_kv16_paged", "attention_kv16_paged", "attention_qsa_kv16_paged", nullptr};
+    int kv_bits_ = 16;
     bool paged_kv_ = false;
     int kv_resident_tokens_ = 8192;
     std::vector<KvLayer> kv_layers_;
@@ -849,17 +850,25 @@ private:
                                                    c_.shared_inter, c_.moe_inter});
         xq_ = arena_.alloc((VkDeviceSize)NT * max_qcols);
         xs_ = arena_.alloc((VkDeviceSize)NT * (max_qcols / 32) * 4);
-        // the K/V caches hold half floats (the kv16 shader variants), which is what makes a 256K context fit
-        // They cover kv_cap_ tokens and grow with the conversation (ensure_kv), so the context limit costs no
-        // VRAM until it is used.
         n_kv_slots_ = n_full;
         const char* ks = std::getenv("QW_KV_START");  // tests force growth with a small start
         const char* kp = std::getenv("QW_KV_PAGED");
         const char* kpages = std::getenv("QW_KV_PAGES");
         paged_kv_ = n_full > 0 && !(kp && std::atoi(kp) == 0);
+        if (const char* bits = std::getenv("QW_KV_BITS")) {
+            if (std::strcmp(bits, "8") == 0) {
+                kv_bits_ = 8;
+                kv_kernels_ = {"qk_norm_rope_kv8_paged", "attention_kv8_paged", "attention_qsa_kv8_paged", "kv_expand_8"};
+            } else if (std::strcmp(bits, "4") == 0) {
+                kv_bits_ = 4;
+                kv_kernels_ = {"qk_norm_rope_kv4_paged", "attention_kv4_paged", "attention_qsa_kv4_paged", "kv_expand_4"};
+            } else if (std::strcmp(bits, "16") != 0) throw std::runtime_error("QW_KV_BITS must be 4, 8 or 16");
+        }
+        if (kv_bits_ != 16 && !paged_kv_) throw std::runtime_error("quantized KV requires paged Vulkan KV");
         if (kpages) kv_resident_tokens_ = std::max(1, std::atoi(kpages));
         if (paged_kv_) {
-            const VkDeviceSize tok_bytes = (VkDeviceSize)c_.n_kv_heads * c_.head_dim * 2;
+            const int head_bytes = kv_bits_ == 16 ? c_.head_dim * 2 : (c_.head_dim / 32) * (1 + kv_bits_) * 4;
+            const VkDeviceSize tok_bytes = (VkDeviceSize)c_.n_kv_heads * head_bytes;
             kv_cap_ = std::min(max_ctx_, ks ? std::max(1, std::atoi(ks)) : std::max(KV_START, kv_resident_tokens_));
             kv_layers_.assign(n_full, {});
             VkDeviceSize vram_total = 0, host_total = 0, tbl_total = 0;
@@ -893,8 +902,8 @@ private:
             hkcache_ = gpu_.create(std::max<VkDeviceSize>(host_total, 256), Mem::HostRead);
             hvcache_ = gpu_.create(std::max<VkDeviceSize>(host_total, 256), Mem::HostRead);
             kv_tbl_ = gpu_.create(std::max<VkDeviceSize>(tbl_total, 256), Mem::HostUpload);
-            std::fprintf(stderr, "[vulkan] paged KV cache: %d resident tokens/layer (%.1f MB VRAM fixed, %.1f MB host backing)\n",
-                         std::min(max_ctx_, kv_resident_tokens_), kv_bytes_ / 1048576.0, 2.0 * host_total / 1048576.0);
+            std::fprintf(stderr, "[vulkan] paged KV cache: %d resident tokens/layer (%.1f MB VRAM fixed, %.1f MB host backing), %d-bit\n",
+                         std::min(max_ctx_, kv_resident_tokens_), kv_bytes_ / 1048576.0, 2.0 * host_total / 1048576.0, kv_bits_);
         } else {
             kv_cap_ = std::min(max_ctx_, ks ? std::max(1, std::atoi(ks)) : KV_START);
             const VkDeviceSize kv = (VkDeviceSize)n_full * kv_cap_ * c_.n_kv_heads * c_.head_dim * 2;
@@ -2022,7 +2031,7 @@ private:
                              g.qn.addr(), g.kn.addr(), rope_.addr(), (uint32_t)pos, kv_only ? 0u : (uint32_t)c_.n_heads,
                              (uint32_t)c_.n_kv_heads, (uint32_t)c_.rope_dim, c_.rms_eps, (uint32_t)L.blk_size,
                              hkcache_->addr + L.host_off, hvcache_->addr + L.host_off, kv_tbl_->addr + L.tbl_off};
-            gpu_.dispatch("qk_norm_rope_kv16_paged", pr, n, pr.n_heads + c_.n_kv_heads);
+            gpu_.dispatch(kv_kernels_.write, pr, n, pr.n_heads + c_.n_kv_heads);
         } else {
             PcQkRope pr{qg_.addr(), kb_.addr(), vb_.addr(), qo_.addr(), kcache_->addr + kv, vcache_->addr + kv,
                         g.qn.addr(), g.kn.addr(), rope_.addr(), (uint32_t)pos, kv_only ? 0u : (uint32_t)c_.n_heads,
@@ -2092,6 +2101,9 @@ private:
         const GLayer& g = L_[l];
         const int s = slot_[l], H = c_.hidden, AD = c_.n_heads * c_.head_dim;
         const VkDeviceSize kv = paged_kv_ ? kv_layers_[s].vram_off : (VkDeviceSize)s * kv_cap_ * c_.n_kv_heads * c_.head_dim * 2;
+        const VkDeviceSize fp16_bytes = (VkDeviceSize)(pos + n) * c_.n_kv_heads * c_.head_dim * 2;
+        const VkDeviceSize scratch_bytes = (VkDeviceSize)acts_cap_ * c_.top_k * H * sizeof(float);
+        const bool expand = kv_bits_ != 16 && !kv_only && n >= 128 && gpu_.coop() && 2 * fp16_bytes <= scratch_bytes;
         bool masked = false, qkv_started = false, selected_ids = false;
         if (qsa_slot_[l] >= 0) {
             const VkDeviceSize ho = (VkDeviceSize)qsa_slot_[l] * host_cap_ * H * 4;
@@ -2099,7 +2111,7 @@ private:
             const int cr = w_.layers[l].compress, top = qsa_.top_blocks(l);
             const uint64_t padded_blocks = groups((pos + n) / cr, 16) * 16;
             const uint64_t cap = acts_cap_, work = cap * c_.top_k * c_.moe_inter;
-            selected_ids = select && n >= 2048 && pos % cr == 0 && g.idx_q_norm.b && top > 0 &&
+            selected_ids = select && (kv_bits_ == 16 || expand) && n >= 2048 && pos % cr == 0 && g.idx_q_norm.b && top > 0 &&
                            padded_blocks <= 65520 &&
                            (uint64_t)n * top <= work && padded_blocks * 128 <= work &&
                            (uint64_t)n * padded_blocks <= cap * c_.top_k * H &&
@@ -2155,7 +2167,7 @@ private:
         if (paged_kv_) {
             const KvLayer& L = kv_layers_[s];
             const auto [pin_b0, pin_b1] = kv_pin_write(s, pos, n);
-            if (!kv_only && !selected_ids) {
+            if (!kv_only && !selected_ids && !expand) {
                 std::vector<int> req;
                 const int total_blks = (pos + n + L.blk_size - 1) / L.blk_size;
                 if (masked) {
@@ -2192,8 +2204,21 @@ private:
         }
         if (!qkv_started) attention_qkv(g, s, n, pos, kv, kv_only);
         if (kv_only) return;
+        uint64_t keys = kcache_->addr + kv, values = vcache_->addr + kv;
+        const bool read_pages = paged_kv_ && !expand;
+        if (expand) {
+            const KvLayer& L = kv_layers_[s];
+            // Reuse the expert output buffer after block selection. Cooperative attention consumes FP16 tiles.
+            const uint32_t blocks = groups(pos + n, 8), width = std::min(blocks, 65535u);
+            gpu_.dispatch(kv_kernels_.expand, PcKvExpand{keys, values, hkcache_->addr + L.host_off, hvcache_->addr + L.host_off,
+                kv_tbl_->addr + L.tbl_off, ey_.addr(), ey_.addr() + fp16_bytes, (uint32_t)(pos + n),
+                (uint32_t)c_.n_kv_heads, (uint32_t)L.blk_size}, width, c_.n_kv_heads, groups(blocks, width));
+            gpu_.barrier();
+            keys = ey_.addr();
+            values = keys + fp16_bytes;
+        }
         if (selected_ids) {
-            if (paged_kv_) {
+            if (read_pages) {
                 const KvLayer& L = kv_layers_[s];
                 const auto [host_k, host_v] = prompt_host_kv(L, pos + n);
                 struct SparseAttentionPaged {
@@ -2209,23 +2234,23 @@ private:
                 struct SparseAttention {
                     uint64_t q, k, v, gate, output, ids; uint32_t pos, heads, kv_heads, cr, top; float scale;
                 };
-                gpu_.dispatch("attention_coop_selected", SparseAttention{qo_.addr(), kcache_->addr + kv, vcache_->addr + kv,
+                gpu_.dispatch("attention_coop_selected", SparseAttention{qo_.addr(), keys, values,
                     qg_.addr(), att_.addr(), act_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads, (uint32_t)c_.n_kv_heads,
                     (uint32_t)w_.layers[l].compress, (uint32_t)qsa_.top_blocks(l), 1.f / std::sqrt((float)c_.head_dim)}, n, c_.n_kv_heads);
             }
-        } else attention_result(s, n, pos, kv, masked ? w_.layers[l].compress : 0);
+        } else attention_result(s, n, pos, keys, values, masked ? w_.layers[l].compress : 0, read_pages);
         gpu_.barrier();
         qx_valid_ = false;
         mat(g.o, att_.addr(), mix_.addr(), n, AD, 0, 0, "attn_o");
         gpu_.barrier();
     }
 
-    void attention_result(int s, int n, int pos, VkDeviceSize kv, int compress) {
-        const bool can_tile = gpu_.coop() && n >= 128 && pos % 16 == 0 && (!paged_kv_ || kv_layers_[s].blk_size >= 16);
+    void attention_result(int s, int n, int pos, uint64_t keys, uint64_t values, int compress, bool read_pages) {
+        const bool can_tile = gpu_.coop() && n >= 128 && pos % 16 == 0 && (!read_pages || (kv_bits_ == 16 && kv_layers_[s].blk_size % 16 == 0));
         const int tiled = can_tile ? n / 16 * 16 : 0;
         const float scale = 1.0f / std::sqrt((float)c_.head_dim);
         if (tiled) {
-            if (paged_kv_) {
+            if (read_pages) {
                 const KvLayer& L = kv_layers_[s];
                 struct PrefillPagedPC {
                     uint64_t q, k, v, gate, output, mask;
@@ -2233,7 +2258,7 @@ private:
                     float scale;
                     uint64_t hk, hv, blk_table;
                     uint32_t kv_blk;
-                } pc{qo_.addr(), kcache_->addr + L.vram_off, vcache_->addr + L.vram_off, qg_.addr(), att_.addr(), hmask_->addr,
+                } pc{qo_.addr(), keys, values, qg_.addr(), att_.addr(), hmask_->addr,
                      (uint32_t)pos, (uint32_t)c_.n_heads, (uint32_t)c_.n_kv_heads, (uint32_t)compress, (uint32_t)mask_words_, scale,
                      hkcache_->addr + L.host_off, hvcache_->addr + L.host_off, kv_tbl_->addr + L.tbl_off, (uint32_t)L.blk_size};
                 gpu_.dispatch("attention_coop_prefill_paged", pc, tiled / 16, c_.n_heads);
@@ -2242,7 +2267,7 @@ private:
                     uint64_t q, k, v, gate, output, mask;
                     uint32_t pos, heads, kv_heads, cr, mask_words;
                     float scale;
-                } pc{qo_.addr(), kcache_->addr + kv, vcache_->addr + kv, qg_.addr(), att_.addr(), hmask_->addr,
+                } pc{qo_.addr(), keys, values, qg_.addr(), att_.addr(), hmask_->addr,
                      (uint32_t)pos, (uint32_t)c_.n_heads, (uint32_t)c_.n_kv_heads, (uint32_t)compress, (uint32_t)mask_words_, scale};
                 gpu_.dispatch("attention_coop_prefill", pc, tiled / 16, c_.n_heads);
             }
@@ -2256,29 +2281,29 @@ private:
         int splits = n <= NT ? (maxlen + 255) / 256 : (maxlen + 1023) / 1024;
         splits = std::max(1, std::min(splits, std::min(64, ATT_PART_MAX / n)));
         const int chunk = (maxlen + splits - 1) / splits;
-        if (paged_kv_) {
+        if (read_pages) {
             const KvLayer& L = kv_layers_[s];
             if (compress) {
-                PcAttnQsaPaged pa{qo_.addr() + offset, kcache_->addr + L.vram_off, vcache_->addr + L.vram_off, part_.addr(),
+                PcAttnQsaPaged pa{qo_.addr() + offset, keys, values, part_.addr(),
                                   (uint32_t)pos, (uint32_t)c_.n_heads, (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits,
                                   scale, hmask_->addr + (VkDeviceSize)tiled * mask_words_ * 4, (uint32_t)compress,
                                   (uint32_t)mask_words_, hkcache_->addr + L.host_off, hvcache_->addr + L.host_off,
                                   kv_tbl_->addr + L.tbl_off, (uint32_t)L.blk_size};
-                gpu_.dispatch("attention_qsa_kv16_paged", pa, n, c_.n_heads, splits);
+                gpu_.dispatch(kv_kernels_.masked, pa, n, c_.n_heads, splits);
             } else {
-                PcAttnPaged pa{qo_.addr() + offset, kcache_->addr + L.vram_off, vcache_->addr + L.vram_off, part_.addr(),
+                PcAttnPaged pa{qo_.addr() + offset, keys, values, part_.addr(),
                                (uint32_t)pos, (uint32_t)c_.n_heads, (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits,
                                scale, hkcache_->addr + L.host_off, hvcache_->addr + L.host_off, kv_tbl_->addr + L.tbl_off,
                                (uint32_t)L.blk_size};
-                gpu_.dispatch("attention_kv16_paged", pa, n, c_.n_heads, splits);
+                gpu_.dispatch(kv_kernels_.dense, pa, n, c_.n_heads, splits);
             }
         } else if (compress) {
-            PcAttnQsa pa{qo_.addr() + offset, kcache_->addr + kv, vcache_->addr + kv, part_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads,
+            PcAttnQsa pa{qo_.addr() + offset, keys, values, part_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads,
                          (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits, scale, hmask_->addr + (VkDeviceSize)tiled * mask_words_ * 4,
                          (uint32_t)compress, (uint32_t)mask_words_};
             gpu_.dispatch("attention_qsa_kv16", pa, n, c_.n_heads, splits);
         } else {
-            PcAttn pa{qo_.addr() + offset, kcache_->addr + kv, vcache_->addr + kv, part_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads,
+            PcAttn pa{qo_.addr() + offset, keys, values, part_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads,
                       (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits, scale};
             gpu_.dispatch("attention_kv16", pa, n, c_.n_heads, splits);
         }

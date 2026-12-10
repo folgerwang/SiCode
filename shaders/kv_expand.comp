@@ -1,0 +1,31 @@
+#version 460
+#include "common.glsl"
+#include "kv_quant.glsl"
+
+// Expand one layer into idle expert scratch for tiled prompt attention.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t k, v, hk, hv, table, out_k, out_v;
+    uint tokens, heads, page;
+} pc;
+
+void store8(uint64_t dst, uint row, uint lane, vec4 a, vec4 b) {
+    uint at = row * 128u + lane * 4u;
+    U32W(dst).v[at] = packHalf2x16(a.xy);
+    U32W(dst).v[at + 1u] = packHalf2x16(a.zw);
+    U32W(dst).v[at + 2u] = packHalf2x16(b.xy);
+    U32W(dst).v[at + 3u] = packHalf2x16(b.zw);
+}
+void main() {
+    uint t = (gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 8u + gl_SubgroupID;
+    if (t >= pc.tokens) return;
+    uint block = t / pc.page, entry = U32(pc.table).v[block];
+    bool host = (entry & 0x80000000u) != 0u;
+    uint phys = (host ? block : entry) * pc.page + t % pc.page;
+    uint h = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID;
+    vec4 a, b;
+    kvRead8(host ? pc.hk : pc.k, phys * pc.heads + h, lane, a, b);
+    store8(pc.out_k, t * pc.heads + h, lane, a, b);
+    kvRead8(host ? pc.hv : pc.v, phys * pc.heads + h, lane, a, b);
+    store8(pc.out_v, t * pc.heads + h, lane, a, b);
+}

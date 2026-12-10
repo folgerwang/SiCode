@@ -612,3 +612,70 @@ host KV backing to 832 MiB. All runs matched the expected JSON. Run `python test
 to compare contiguous, fully resident and forced-spill KV including split prefill and three decode
 steps. The script accepts a Release executable path for isolated builds. Local raw reports and logs
 are under `build/paged-carry`. The measurements cover long-prompt prefill on the 5090.
+
+### Quantized Vulkan KV carryover, RTX 5090 (2026-12-10)
+
+`QW_KV_BITS=8` and `4` enable group-wise affine quantization of K after normalization and RoPE,
+and of V after projection. Groups contain 32 features and share an FP16 minimum and step. The
+writer packs directly into the page indicated by the page table. Decode reconstructs groups in its
+split-K attention shader. Tiled prompt attention expands the layer into existing expert scratch once
+per batch. The FP16 cache remains the default.
+
+Qwen3.8-Flash-Next UD-Q4_K_XL, RTX 5090, 256 GiB installed RAM, 211.6–213.6 GiB available
+at process launch. Each benchmark used a fresh process, greedy generation, 8,192 resident KV
+tokens per layer and an 8,192-token stream chunk cap. The Vulkan expert cache was 19.0 GiB with
+a 74.6 GiB host arena. Strata used INT8 KV, an 18.91 GiB expert cache and its native speculative
+decoder. File cache was uncontrolled. Every generated answer matched the expected JSON fields.
+The lookup covers 9,282 prompt tokens and the review covers 20,865.
+
+| Cache | Lookup prefill tok/s | Review prefill tok/s (runs) | Review decode tok/s (runs) | KV pool / host backing on review | Peak review process RAM |
+|---|---:|---:|---:|---:|---:|
+| Vulkan FP16 | 3,030 | 3,752 / 3,842 / 3,884 | 60.2 / 60.8 / 60.5 | 208 / 832 MiB | 160.2 GiB |
+| Vulkan INT8 | 3,077 | 3,869 / 3,897 / 3,872 | 65.3 / 62.8 / 65.1 | 117 / 468 MiB | 159.7 GiB |
+| Vulkan INT4 | 3,067 | 3,919 / 3,874 / 3,962 | 64.3 / 62.9 / 64.3 | 65 / 260 MiB | 159.4 GiB |
+| Strata INT8 | 3,805 | 4,740 | 57.9 | 3.09 GiB pinned host backing for 262,144 cells | 105.4 GiB |
+
+At the FP16 pool's **byte budget**, 14,528 resident INT8 tokens used 207.5 MiB and reached 3,880
+review tok/s, with 614 host fallbacks. At 26,176 INT4 tokens the pool used 207.7 MiB and reached
+3,968 tok/s with zero host fallbacks. Each ran once and passed the five-field review. Local raw
+measurements, return text, memory samples and driver settings are under `build/paged-bits`.
+
+To reproduce the low-level checks, build the Vulkan `kv_codec_test` target and run
+`python tests/check_kv_codec.py <kv_codec_test executable>`. NumPy independently constructs both
+physical pools, including unused slots, and checks packed words, FP16 expansion and split-K attention
+against a float64 softmax. Run `python tests/check_sparse_prompt.py <qwen executable>` for an
+end-to-end comparison with FP16 that exercises growth, eviction, split prefill and decode.
+`python tests/compare_kv_logits.py <qwen executable> <model> --case <ids-file> <suffix-length>`
+compares full-vocabulary predictions across precisions along a fixed continuation. Repeat `--case`
+to include more continuations. Token files accept spaces or commas. The evaluator's
+`--eval-logits FILE` writes one native float32 vocabulary row per teacher-forced suffix token.
+
+The teacher-forced comparison used the 248,320-token vocabulary, draft disabled, with the same
+input IDs at every position. Code and prose each used a 2,048-token prefix and 192 continuation
+tokens drawn from `src/qwen4_vk.cpp` and `README.md`. The lookup and review used their full prompt
+and the FP16 answer followed by the end-of-turn token. Top-1 agreement measures whether the same
+token had the highest score. KL is measured from FP16 to the compressed distribution in nats.
+
+| Continuation | Positions | INT8 top-1 agreement | INT4 top-1 agreement | INT8 mean KL | INT4 mean KL |
+|---|---:|---:|---:|---:|---:|
+| C++ | 192 | 191 | 188 | 0.00119 | 0.00662 |
+| Technical prose | 192 | 185 | 175 | 0.01110 | 0.03495 |
+| Lookup answer | 23 | 22 | 22 | 0.00024 | 0.00145 |
+| Review answer | 81 | 81 | 81 | 0.00010 | 0.00018 |
+| All positions | 488 | 479 | 466 | 0.00487 | 0.01645 |
+
+Across the 488 positions, the 95th-percentile KL was 0.02332 for INT8 and 0.07758 for INT4.
+Mean target-token negative log-likelihood changed by +0.00441 and −0.00001 nats respectively.
+These are four continuations, with the largest top-1 changes on prose. The 257- and 4,099-token
+tiny fixtures also compared every vocabulary logit byte-for-byte between resident and spilled
+caches during five and three decode steps respectively. All 117 SPIR-V modules passed
+`spirv-val --target-env vulkan1.3`. Vulkan validation exposed two device feature flags required by
+the cooperative shaders. The backend now requests the Vulkan memory model and device scope when
+using cooperative matrices.
+
+On the final build, the isolated codec and sparse-prompt suites passed with Khronos synchronization
+validation enabled, including direct packed attention with cooperative matrices disabled. For each
+compressed format, enabling and disabling speculative decoding produced byte-identical 80-token
+review answers. With drafting enabled the final INT8 run verified 60 accepted draft tokens in
+20 passes (1.12 s in verification), and INT4 verified 59 in 21 passes (1.13 s). FP16 accepted 59
+in 21 passes (1.21 s). These acceptance counts apply to this review and its greedy decoding settings.

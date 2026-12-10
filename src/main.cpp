@@ -12,6 +12,7 @@
 #include <iterator>
 #include <iostream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -60,7 +61,7 @@ struct Options {
     std::string system;
     std::string tokenize;
     std::string tokenize_file;
-    std::string eval_ids;
+    std::string eval_ids, eval_logits;
     int eval_split = 0;
     int max_ctx = 0;  // 0 = the model's default: 262144 for the GGUF model, 32768 for FP8
     int max_new = 4096;
@@ -109,7 +110,8 @@ void usage() {
         "  --mtp FILE           use this draft head GGUF instead\n"
         "  --pipe               serve chat turns over stdin/stdout, one JSON object per line (see sicode/README.md)\n"
         "  --tokenize TEXT      print token ids and exit\n"
-        "  --eval IDS           comma-separated ids: run and print top-10 logits of last position\n");
+        "  --eval IDS           comma-separated ids or @FILE of ids: print final top-10 logits\n"
+        "  --eval-logits FILE   write float32 logits predicting each of the --eval-split suffix tokens\n");
 }
 
 #ifdef _WIN32
@@ -265,6 +267,7 @@ int main(int argc, char** argv) {
         else if (a == "--pipe") o.pipe = true;
         else if (a == "--tokenize") o.tokenize = next();
         else if (a == "--tokenize-file") o.tokenize_file = next();
+        else if (a == "--eval-logits") o.eval_logits = next();
         else if (a == "--eval") o.eval_ids = next();
         else if (a == "--eval-split") o.eval_split = std::stoi(next());
         else if (a == "-h" || a == "--help") { usage(); return 0; }
@@ -388,18 +391,38 @@ int main(int argc, char** argv) {
 
         std::vector<float> logits(cfg.vocab);
 
+        if (!o.eval_logits.empty() && (o.eval_ids.empty() || o.eval_split < 1))
+            throw std::runtime_error("--eval-logits requires --eval IDS and a positive --eval-split");
         if (!o.eval_ids.empty()) {
-            std::vector<int> ids;
-            for (size_t p = 0; p < o.eval_ids.size();) {
-                size_t q = o.eval_ids.find(',', p);
-                if (q == std::string::npos) q = o.eval_ids.size();
-                ids.push_back(std::stoi(o.eval_ids.substr(p, q - p)));
-                p = q + 1;
+            if (o.eval_ids.front() == '@') {
+                std::ifstream input(o.eval_ids.substr(1));
+                if (!input) throw std::runtime_error("could not open the --eval token file");
+                o.eval_ids.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+                if (o.eval_ids.empty()) throw std::runtime_error("empty --eval token file");
             }
+            std::replace(o.eval_ids.begin(), o.eval_ids.end(), ',', ' ');
+            std::istringstream tokens(o.eval_ids);
+            std::vector<int> ids;
+            for (int id; tokens >> id;) {
+                if (id < 0 || id >= cfg.vocab) throw std::runtime_error("token outside vocabulary in --eval");
+                ids.push_back(id);
+            }
+            if (ids.empty() || !tokens.eof()) throw std::runtime_error("invalid token list in --eval");
             // prefill all but the last `eval_split` tokens, then feed those one at a time (decode path)
+            if (o.eval_split < 0) throw std::runtime_error("--eval-split must be nonnegative");
             const int split = std::min<int>(o.eval_split, (int)ids.size() - 1);
             be->forward(ids.data(), (int)ids.size() - split, logits.data());
-            for (int i = (int)ids.size() - split; i < (int)ids.size(); i++) be->forward(&ids[i], 1, logits.data());
+            std::ofstream dump;
+            if (!o.eval_logits.empty()) {
+                if (!split) throw std::runtime_error("--eval-logits requires at least two input tokens");
+                dump.exceptions(std::ios::failbit | std::ios::badbit);
+                dump.open(o.eval_logits, std::ios::binary);
+            }
+            for (int i = (int)ids.size() - split; i < (int)ids.size(); i++) {
+                if (dump.is_open()) dump.write(reinterpret_cast<const char*>(logits.data()), cfg.vocab * sizeof(float));
+                be->forward(&ids[i], 1, logits.data());
+            }
+            if (dump.is_open()) dump.close();
             std::vector<int> idx(cfg.vocab);
             for (int i = 0; i < cfg.vocab; i++) idx[i] = i;
             std::partial_sort(idx.begin(), idx.begin() + 10, idx.end(), [&](int a, int b) { return logits[a] > logits[b]; });
