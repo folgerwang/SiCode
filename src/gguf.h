@@ -10,7 +10,7 @@
 
 // ggml tensor types used by the GGUF quantizations we can run.
 enum class GType : uint32_t {
-    F32 = 0, F16 = 1, Q5_1 = 7, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ4_NL = 20, BF16 = 30, Unknown = 0xFFFF
+    F32 = 0, F16 = 1, Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ4_NL = 20, BF16 = 30, Unknown = 0xFFFF
 };
 const char* gtype_name(GType t);
 // Weights per quantization block and bytes per block (1/element size for the float types, 0/0 if unsupported).

@@ -11,7 +11,12 @@ Q4Config Q4Config::load(const Gguf& g) {
 
     Q4Config c;
     c.hidden = u("embedding_length");
-    c.n_layers = u("block_count");
+    const int blocks = u("block_count");
+    const int draft_layers = (int)g.kv_num(p + "nextn_predict_layers", 0);
+    if (draft_layers < 0 || draft_layers > 1 || blocks <= draft_layers)
+        throw std::runtime_error("unsupported GGUF trunk/draft layer count");
+    c.n_layers = blocks - draft_layers;
+    c.embedded_mtp = draft_layers == 1;
     c.vocab = (int)g.kv("tokenizer.ggml.tokens").strs.size();
     c.rms_eps = (float)g.kv_num(p + "attention.layer_norm_rms_epsilon", 1e-6);
     c.n_heads = u("attention.head_count");
@@ -39,7 +44,11 @@ Q4Config Q4Config::load(const Gguf& g) {
     if (c.n_heads % c.n_kv_heads) throw std::runtime_error("unsupported attention head counts");
 
     const int interval = (int)g.kv_num(p + "full_attention_interval", 4);
-    for (int l = 0; l < c.n_layers; l++) c.is_full_attn.push_back((l + 1) % interval == 0);
+    const auto* recurrent = g.find_kv(p + "attention.recurrent_layers");
+    if (interval <= 0 || (recurrent && recurrent->ints.size() != (size_t)blocks))
+        throw std::runtime_error("invalid recurrent layer layout");
+    for (int l = 0; l < c.n_layers; l++)
+        c.is_full_attn.push_back(recurrent ? !recurrent->ints[l] : (l + 1) % interval == 0);
 
     c.compress.assign(c.n_layers, 0);
     if (const GValue* cr = g.find_kv(p + "attention.compress_ratios")) {
@@ -91,12 +100,27 @@ struct Loader {
     const Q4Config& c;
     gq::GMat mat(const std::string& n, int rows, int cols, int count = 1) const { return gq::make_mat(g.get(n), n, rows, cols, count); }
     std::vector<float> vec(const std::string& n, size_t len) const { return gq::to_floats(g.get(n), n, len); }
+    void projection_pair(const std::string& merged, int cols, const std::string& first, int rows_a, gq::GMat& a,
+                         const std::string& second, int rows_b, gq::GMat& b) const {
+        if (g.find(merged)) {
+            a = mat(merged, rows_a + rows_b, cols);
+            b = a;
+            b.data = a.row(rows_a);
+            a.rows = rows_a;
+            b.rows = rows_b;
+        } else {
+            a = mat(first, rows_a, cols);
+            b = mat(second, rows_b, cols);
+        }
+    }
     Q4Hc hc(const std::string& pre, bool inject) const {
         Q4Hc h;
         h.norm = vec(pre + "norm.weight", c.hc_dim());
-        h.down = mat(pre + "down.weight", c.hc_rank, c.hc_dim());
+        if (inject)
+            projection_pair(pre + "down_inject.weight", c.hc_dim(), pre + "down.weight", c.hc_rank, h.down,
+                            pre + "inject.weight", c.hc, h.inject);
+        else h.down = mat(pre + "down.weight", c.hc_rank, c.hc_dim());
         h.up = mat(pre + "up.weight", c.hc_dim(), c.hc_rank);
-        if (inject) h.inject = mat(pre + "inject.weight", c.hc, c.hc_dim());
         return h;
     }
     Q4Layer layer(int l, bool full_attn, int compress, bool ple) const {
@@ -123,10 +147,10 @@ struct Loader {
             }
         } else {
             const int VD = c.lin_value_dim(), NV = c.lin_v_heads;
-            L.qkv = mat(b + "attn_qkv.weight", c.conv_dim(), H);
-            L.z = mat(b + "attn_gate.weight", VD, H);
-            L.alpha = mat(b + "ssm_alpha.weight", NV, H);
-            L.beta = mat(b + "ssm_beta.weight", NV, H);
+            projection_pair(b + "attn_qkv_gate.weight", H, b + "attn_qkv.weight", c.conv_dim(), L.qkv,
+                            b + "attn_gate.weight", VD, L.z);
+            projection_pair(b + "ssm_beta_alpha.weight", H, b + "ssm_beta.weight", NV, L.beta,
+                            b + "ssm_alpha.weight", NV, L.alpha);
             L.out = mat(b + "ssm_out.weight", H, VD);
             L.conv1d = vec(b + "ssm_conv1d.weight", (size_t)c.conv_dim() * c.conv_kernel);
             L.dt_bias = vec(b + "ssm_dt.bias", NV);

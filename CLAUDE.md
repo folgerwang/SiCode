@@ -383,3 +383,207 @@ generation from 11 to about 24 tok/s.
 - The experts last used in the same layer one pass earlier name only 13-16% of the misses.
 - RAM on this machine is 4 x 64 GB at 6400 (Win32_PhysicalMemory), not the 192 GB the Machine section gives for
   the 4090 machine.
+
+## Same-file decode comparison on the shared RTX 4090 (2026-12-04)
+
+- Release build of `b2acf59` and installed Strata 0.1.50. Each observation starts a fresh process, consumes the
+  same 37 token IDs and generates 400 greedy tokens with thinking off and a 262,144-token context. Prompt:
+  “Write a detailed field guide for diagnosing intermittent packet loss on an office network, with numbered
+  examples and a worked case study.” The reported rate excludes startup and prefill.
+- Strata's pack was built with its installed `iq_pack.py --compat-bf16` from the local UD-Q4_K_XL shards. The
+  expert bytes are shared. Some small projections round to BF16. Each engine used its own draft head and
+  verification policy (Vulkan draft 3, Strata spec 4 with minimum probability 0.5 and int8 KV).
+- Match **reported cache bytes**: Vulkan `--expert-cache 11264` gave 3,696 slots / 11.0 GiB, Strata 0.1.50
+  `--expert-cache 2958` with its standard profile gave 3,775 slots / 11.00 GiB. The same numeric option
+  has different units. Strata with 3,696 requested and its profile loaded allocated 13.74 GiB instead.
+  Vulkan used 16 CPU threads and Strata used 15 pool workers plus the host thread.
+- Vulkan's no-stats controls, in execution order (tail skip 0, 7, 7, 0): 35.77, 48.07, 52.17, 40.87 tok/s.
+  The two output files at each setting matched byte for byte, and changing the setting changed the output.
+  Vulkan reported 142 GiB available and disabled its expert arena. Its guard requires twice the arena size
+  plus 8 GiB (about 157 GiB here). Strata registered a single 71.73 GiB expert arena for GPU reads over PCIe.
+- With each engine's own profile, Vulkan started each run from a fresh copy of the same `expert_usage.bin`;
+  Strata loaded its bundled `expert-profile.bin`. Two runs per cell, generation tokens/s:
+
+  | Routing | Vulkan | Strata 0.1.50 |
+  |---|---|---|
+  | Full (tail skip 0) | 37.15, 40.31 | 54.2, 56.4 |
+  | Skip missed experts at rank 7 or below | 48.28, 50.55 | 63.5, 63.6 |
+
+  The full-routing runs in Strata served 11.1–11.9% of routed lookups through GPU reads over PCIe.
+  These are end-to-end decode comparisons on one prompt. The generated continuations can differ.
+- Holding full routing and the 11 GiB cache fixed, Strata with `--pcie-frac 0` delivered 49.9 and 53.1 tok/s.
+  Its DONE counters confirmed zero PCIe expert lookups. The mean fell from 55.3 to 51.5 tok/s and remained
+  above Vulkan's 38.7. The routing mix and accepted drafts differed, so the 3.8 tok/s difference is an observed
+  end-to-end change, not an isolated transfer-time measurement.
+
+## Implementation review against the installed Strata release (RTX 4090)
+
+The engine component's BUILD.json identifies commit `1aff6d14117b` (0.1.50). Source references below use
+that revision. The desktop control package and later Strata benchmarks refer to different revisions.
+
+In this release the default PCIe mode is a GPU copy kernel. It fetches selected host blobs into staging,
+rebases their pointers, then runs the grouped expert kernel. The benchmark supplied no `--pcie-mode`.
+The PCIe-share control measures the contribution of this staged path. A grouped matmul reading weights
+directly from host memory would be a different experiment.
+[Mode selection](https://github.com/Niko1221/Strata/blob/1aff6d14117b/src/program/generate.cpp#L9258)
+and [verifier staging](https://github.com/Niko1221/Strata/blob/1aff6d14117b/src/core/verify.cpp#L2133).
+
+| Area | Vulkan at b2acf59 | Strata at 1aff6d14117b | Experiment |
+|---|---|---|---|
+| CPU expert work | `qwen4_vk.cpp::moe` runs grouped gate/up jobs, a separate SwiGLU pass, down jobs and a separate FP16 output pack. `quant.cpp::run_jobs` builds input sums and row schedules at each invocation. | The native gate/up fallback computes both dots and writes the activated product in the same row loop. Its UD-Q4_K_XL multi-token Q4_K CPU specialization is opt-in. | Keep the existing float dot arithmetic, pair gate/up row work and write the product directly. Pack down results to the transfer buffer as rows finish. Compare single-token and shared-expert groups against the existing path. |
+| Missed-expert storage | CPU jobs slice the GGUF even when the optional GPU-readable arena is present. The arena uses native blocks for K-quants and planar Q8 with float scales. Startup also touches uncached experts in the mapped GGUF. | A single host arena holds the runtime expert blobs. CPU workers and the GPU PCIe path can address those blobs. | Make RAM backing common to CPU jobs, GPU copies, cache fills and warmup. First benchmark CPU reads from the chosen host-visible, CPU-cached memory against the mapped file. Track peak working set, hard faults and commit during load and generation before changing the memory guard. |
+| Draft and verify | The CPU reads every vocabulary logit, finds the maximum and computes the draft probability with a double-precision exponential sum. Greedy trunk verification also returns all float logits. | GPU kernels reduce logits to token IDs and draft confidences. The logged draft head used 106,299 vocabulary entries. A low-confidence candidate already computed can still be verified. | Test decision placement independently from bandwidth. A full Vulkan row is 993,280 bytes. A greedy GPU reduction can keep the existing vocabulary, deterministic tie-breaking and the full-logits evaluation path. Check confidences near 0.5. |
+| Cache policy | Persisted counts choose the preload; default eviction decisions use session counts starting at zero. Fills can require a CPU repack. | A supplied profile seeds the cache; the adaptive tier can swap groups asynchronously. | Replay identical routing traces at the same byte budget. Compare the existing decayed-count option, a bounded preload prior, and baseline. Report unique misses, subsequent uses per fill and actual decode time. |
+| Prompt reading | Streamed experts and device FP16 cooperative-matrix kernels are already available. Sparse block selection can require a GPU wait, CPU selection and a mask upload. | The prefill implementation includes device-side sparse selection and multiple expert kernel paths. The K-quant MMQ path is gated by STRATA_MMQ_KQ in this release. | Measure cold, non-reused prompts at 2K, 4K and 8K. Port sparse selection first if the earlier profile reproduces. Match selected blocks and logits near the selection boundary. Attribute each quant type's actual dispatch before estimating gains from integer GEMM. |
+
+Full-routing Vulkan used 9.92–10.77 s per 400-token office answer. It timed 7.78–8.49 s in multi-row
+verification and 0.74–0.78 s in drafting. Single-row trunk fallback when no candidate is offered is outside
+the verify timer. Backend lifetime and per-stage timers have different scopes, and GPU work overlaps CPU
+experts. Normalize engine comparisons by **all** routed lookups: Strata h0's 148,561 resident hits are
+59.4% of 250,080 routes, although its printed hit rate uses a 220,444-lookup denominator and reports 67.4%.
+
+Sources:
+[CPU experts](https://github.com/Niko1221/Strata/blob/1aff6d14117b/src/kernels/cpu/native_expert.cpp#L355),
+[expert storage](https://github.com/Niko1221/Strata/blob/1aff6d14117b/src/core/expert_source.cpp#L5955),
+[draft policy](https://github.com/Niko1221/Strata/blob/1aff6d14117b/src/core/mtp.cpp#L1684),
+[verification](https://github.com/Niko1221/Strata/blob/1aff6d14117b/src/core/verify.cpp#L2129),
+[quantized prompt kernels](https://github.com/Niko1221/Strata/blob/1aff6d14117b/src/prefill/moe_mmq.cu#L37).
+
+### Draft-confidence experiment
+
+One isolated Release binary, with a runtime switch controlling just whether the draft that crosses the
+0.5 threshold is offered to the verifier before stopping. The official default discards that candidate.
+Both arms used draft 3, full expert routing, the same 11 GiB cache and a fresh copy of the saved profile.
+Each generated 400 tokens in a fresh process. Order was baseline / variant / variant / baseline for office
+and the reverse for code.
+
+| Prompt | Baseline tok/s | Offer the last candidate tok/s | Accepted draft tokens: baseline / variant |
+|---|---|---|---|
+| Office packet-loss guide | 39.31, 43.37 | 42.30, 42.84 | 237 / 249 |
+| CSV parser and tests | 50.88, 51.45 | 45.97, 50.38 | 265–266 / 268 |
+
+The variant cut office trunk iterations from 163 to 151, but averaged only 3.0% faster. On code it averaged
+5.8% slower. All four office outputs were byte-identical. Three code outputs matched, and one baseline
+repeat differed. This sample supports retaining the current default and timing verification windows by
+width and committed tokens before introducing a different policy. Logs and the temporary harness are in
+`build/draft-policy-study`.
+
+### Fresh long-prompt comparison
+
+`tests/very_long_prompt.txt`, the same 8,596 chat-formatted token IDs, one output token, full routing,
+11 GiB expert caches and a new process for each run. Order: Vulkan, Strata, Strata, Vulkan.
+Vulkan baseline: 568.9 / 574.2 input tok/s (15.11 / 14.97 s); Strata 0.1.50: 1,263.3 / 1,327.9
+(6.80 / 6.47 s). Both Strata DONE records report zero reused tokens. The engine-reported prompt times
+exclude model loading and include each engine's own preparation for decode.
+
+Vulkan sent 68.7 GiB in each run and recorded 0.01 s of exposed waiting for the streamed experts.
+Sparse selection took 1.25 / 1.29 s on the CPU, with a 0.78 / 0.77 s GPU wait before it. Returning
+VRAM to the expert cache took 0.78 / 0.75 s. The GPU wait includes earlier queued work. Porting the
+selector can remove the round trip; only an end-to-end comparison can establish how much time it saves.
+Measure the GPU trunk, expert GEMMs, draft-block catch-up and cache restoration separately to account
+for the remaining gap. Logs and the harness are under `build/draft-policy-study/prefill*`.
+
+### Paired CPU expert projections on Vulkan, RTX 4090
+
+`QW_PAIRED_EXPERTS=1` pairs a missed expert's gate/up projection jobs on one worker and applies SwiGLU
+to a small row tile immediately. The separate up-output buffer and activation pass are unnecessary in
+this mode. It reuses the existing quantized dot and tile arithmetic. The default remains the separate
+path. The original Release executable and source snapshot are in
+`backups/vulkan-before-paired-experts-20261204-220056`.
+
+Each cell below is two fresh processes, 400 generated tokens, greedy, full routing, 16 CPU threads
+and 11 GiB expert cache, with the same saved expert profile restored for each Vulkan start.
+The original executable was the actual pre-change binary, verified against the backup by SHA-256.
+
+| Prompt | Original Vulkan tok/s | Paired Vulkan tok/s | Change in mean |
+|---|---|---|---|
+| Office troubleshooting guide | 39.81, 43.31 | 41.07, 43.67 | +1.9% |
+| CSV parser and tests | 49.69, 51.07 | 46.63, 51.85 | -2.3% |
+
+The ranges overlap on both prompts, and routing and accepted drafts varied. Tiny-model comparisons
+with zero expert cache forced the CPU path on 6, 90 and 300 tokens. Top tokens matched and the
+largest reported top-five difference from the backup was 0.0002.
+The real GGUF passed all four CPU-reference comparisons with the port enabled (maximum top-five
+difference 0.2550, tolerance 0.5). The port and the backup produced different office continuations.
+Strata 0.1.50 on the same prompts, two fresh sessions each, full routing and 11 GiB cache:
+56.5 / 56.8 tok/s on office, 62.4 / 61.9 on code. Logs are in `build/paired-experts`.
+
+
+### Vulkan decode routing and output selection on RTX 4090
+
+Qwen3.8-Flash-Next UD-Q4_K_XL, 16 CPU threads, 11 GiB expert cache, greedy generation,
+full routing, 400 output tokens per fresh process. The office and code prompts and the Strata
+reference sessions match the preceding experiment. Each Vulkan process started from a copy of the
+same expert profile. The cache can evolve differently between runs. The saved executable is in
+`backups/vulkan-before-routing-20261204-222935`, alongside the revision and its working tree patch.
+
+| Configuration | Office tok/s | CSV parser tok/s |
+|---|---:|---:|
+| Saved executable | 43.99, 43.77, 43.85 | 51.68, 50.72, 52.26 |
+| GPU token selection | 44.26 | 52.20 |
+| GPU route planning and selection | 43.43 | 52.89 |
+| Shared arena, fixed 25% share and GPU selection (draft and verification only) | 43.02 | 52.71 |
+| Shared arena, adaptive transfers and GPU selection | 49.16, 50.95 | 53.01, 55.88 |
+| Repack at most two misses per layer into a small staging buffer (experiment only) | 39.88 | 42.35 |
+| Strata 0.1.50 reference | 56.50, 56.80 | 62.40, 61.90 |
+
+The shared 74.6 GiB arena serves both CPU expert rows and PCIe copies for compatible codecs.
+Q8 CPU rows keep their original block format in the GGUF. The first adaptive office run copied
+39% of distinct misses on average and computed 44,198 experts on the CPU, versus 73,895 in the
+first backup run. These counters cover the whole session. Different CPU and GPU rounding and
+different cache placement can change the generated continuation. The startup times for those
+two office runs were 14.5 s and 12.2 s respectively. All new settings are opt-in.
+
+In the fresh office baseline measured with `QW_WINDOW_TIMING=1`, the 163 trunk windows in the
+generation interval took 20.46 ms per output token. CPU experts took 12.34, routing wait 5.83,
+preparation and submission 0.82, recording commands up to the routing wait 0.49, the final GPU
+wait 0.48, head recording/readback and state maintenance 0.16, embedding 0.13, other pass setup
+0.11, and remaining layer work 0.10 ms/token. Draft, commit, and other work outside the trunk
+are excluded. The end-to-end rate in this timing run was 43.53 tok/s.
+
+Validation covered 64 generated tokens with every routed expert on the CPU, both GGUF and shared
+expert backing, and byte-identical output from the saved executable. On the tiny fixture the GPU
+planner matched the backup's ten printed logits for empty, partial and fully resident caches.
+The GPU selector chose the first index for equal maxima across tiles, returned the final vocabulary
+index when appropriate, and agreed with a double-precision reference on both sides of the 0.5
+draft-confidence cutoff. Logs and benchmark scripts are under `build/route-select`.
+
+The same window timers on the adaptive shared-arena configuration recorded 153 trunk windows,
+17.34 ms/output token and 50.79 tok/s end to end. CPU expert work fell to 8.83 ms/token,
+routing wait rose to 6.41, and table preparation plus submission took 0.76. The rest of the
+trunk took 1.35 ms/token. The saved Strata office timing reported approximately 8.80, 6.82
+and 0.10 ms/token respectively, with backend-specific timer boundaries.
+
+
+### RTX 4090 draft cache and proposal head
+
+The normal qwen4exp Vulkan entry point on the desktop RTX 4090 enables the shared expert arena
+(subject to the RAM check), GPU token selection, and a 65,536-row draft prefix. Following a
+token outside the prefix the proposal uses the full head. Trunk verification and sampled target
+distributions use all 248,320 tokens. Set `QW_DRAFT_VOCAB=0` for full-vocabulary proposals.
+The commit path keeps the pending trunk state, draft KV and sparse index keys. It skips the
+draft query, attention output, expert computation and prompt-time transfers for those experts.
+
+Fresh-process generation on the same GGUF with an 11 GiB expert cache, 16 CPU threads, full
+routing and 400 greedy output tokens. Each run started from a copy of the same expert profile.
+The backup had its fastest previously tested configuration enabled. The release used its
+device defaults. GPU and CPU math and changes in verification windows can affect greedy text.
+
+| Prompt | Previous tuned Vulkan, tok/s | New release, tok/s |
+|---|---:|---:|
+| Office guide | 47.08, 49.32 | 51.59, 52.72 |
+| CSV parser | 53.79, 54.48 | 58.08, 60.15 |
+| Chinese office guide | 43.05 | 44.48 |
+
+The 8,596-token prefill ran at 602.1 input tok/s on the backup, 624.2
+on the state-only commit build and 598.3 on the release with optional
+GPU sparse index projections. Each prefill measurement used one new process and one output token.
+CPU sparse block scoring and selection remain active with `QW_PROJECT_QSA=1`.
+
+The fixed-placement 96-token output matched the backup with state-only commits and with the
+proposal shortlist. Sparse index projections on the 90- and 300-token tiny-model fixtures matched
+the backup's top token and five printed logits. Longer draft windows, n-gram lookup, splitting the
+expert dispatch around copies, and changing the CPU/GPU work split had mixed or slower results.
+The release keeps the three-token draft window and the prior expert scheduler. Raw logs and test
+drivers are under `build/mtp-commit`. The prior executable, source changes and untracked shaders
+are in `backups/vulkan-before-mtp-commit-20261204-230330`.

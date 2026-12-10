@@ -9,10 +9,12 @@ rng = np.random.default_rng(1234)
 H, LAYERS, VOCAB = 512, 4, 512
 HEADS, KV, HD = 2, 1, 256
 IDX_H, IDX_D, BUDGET, CR = 2, 128, 16, 4          # QSA selects once more than 4 blocks (16 tokens) exist
+if "--sparse-prompt" in sys.argv[2:]:
+    H, HEADS, IDX_H, BUDGET = 768, 4, 4, 128
 KH, VH, SD, CK = 2, 4, 128, 4                    # deltanet: key heads, value heads, state size, conv kernel
 E, TOPK, FF = 16, 4, 128
 HC, RANK = 4, 64
-NGRAM, PER_GRAM, PLE_K, PLE_DIM = 3, 2, 4, 128
+NGRAM, PER_GRAM, PLE_K, PLE_DIM = 3, 2, 4, H // 4
 PLE_SIZES = [1009, 1013, 1019, 1021]
 EOS, IM_END = 256, 258
 KEY, VAL = KH * SD, VH * SD

@@ -1,0 +1,62 @@
+// First reduce tiles of logits. A second dispatch merges their maxima and
+// (for draft confidence) their softmax denominators relative to the row max.
+#version 460
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t src, dst;
+    uint width, merge, confidence;
+} pc;
+shared float maxima[8], sums[256];
+shared uint indices[8];
+void main() {
+    uint lane = gl_LocalInvocationID.x, tile = gl_WorkGroupID.x;
+    uint begin = pc.merge != 0 ? 0 : tile * 1024;
+    uint end = pc.merge != 0 ? pc.width : min(begin + 1024, pc.width);
+    uint stride = pc.merge != 0 ? 3 : 1;
+    uint row = gl_WorkGroupID.y * pc.width;
+    float m = uintBitsToFloat(0xff800000u);
+    uint best = 0xffffffffu;
+    for (uint i = begin + lane; i < end; i += 256) {
+        uint off = (row + i) * stride;
+        float v = F32(pc.src).v[off];
+        uint id = pc.merge != 0 ? U32(pc.src).v[off + 1] : i;
+        if (v > m || (v == m && id < best)) { m = v; best = id; }
+    }
+    float wave_max = subgroupMax(m);
+    uint wave_best = subgroupMin(m == wave_max ? best : 0xffffffffu);
+    if (subgroupElect()) {
+        maxima[gl_SubgroupID] = wave_max;
+        indices[gl_SubgroupID] = wave_best;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        uint i = gl_SubgroupInvocationID;
+        float v = i < gl_NumSubgroups ? maxima[i] : uintBitsToFloat(0xff800000u);
+        uint id = i < gl_NumSubgroups ? indices[i] : 0xffffffffu;
+        float top = subgroupMax(v);
+        uint winner = subgroupMin(v == top ? id : 0xffffffffu);
+        if (i == 0u) { maxima[0] = top; indices[0] = winner; }
+    }
+    barrier();
+    if (pc.confidence != 0) {
+        float sum = 0;
+        for (uint i = begin + lane; i < end; i += 256) {
+            uint off = (row + i) * stride;
+            float weight = pc.merge != 0 ? F32(pc.src).v[off + 2] : 1.0;
+            sum += weight * exp(F32(pc.src).v[off] - maxima[0]);
+        }
+        sums[lane] = sum;
+        barrier();
+        for (uint d = 128; d > 0; d >>= 1) {
+            if (lane < d) sums[lane] += sums[lane + d];
+            barrier();
+        }
+    }
+    if (lane == 0) {
+        uint off = (gl_WorkGroupID.y * gl_NumWorkGroups.x + tile) * 3;
+        F32(pc.dst).v[off] = maxima[0];
+        U32W(pc.dst).v[off + 1] = indices[0];
+        F32(pc.dst).v[off + 2] = pc.confidence != 0 ? sums[0] : 0.0;
+    }
+}

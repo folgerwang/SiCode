@@ -99,16 +99,44 @@ chat-35b.bat [cpu|vulkan]  # 35B (FP8)
 chat-122b.bat              # 122B (FP8)
 ```
 
+For text generation with the AtomicChat Qwen4-35B-A3B GGUF, point the Vulkan executable at its model directory.
+It reads the embedded draft head automatically.
+
+```powershell
+.\build\Release\qwen.exe --backend vulkan --model .\models\Qwen4-35B-A3B-Uncensored-GGUF --no-think -p "What is the capital of France?"
+```
+
 `qwen.exe --model PATH` takes a directory of `*.gguf` shards (or one `.gguf` file) or an FP8 safetensors model
 directory. Any other GGUF quantization of Qwen3.8-Flash-Next works on the CPU backend as long as its tensors are
-F32 / F16 / BF16 / Q8_0 / Q4_K / Q5_K / Q6_K / Q5_1 / IQ4_NL; the Vulkan backend needs the routed experts in
-Q4_K, Q5_K, Q8_0 (gate/up) and additionally Q5_1 (down).
+F32 / F16 / BF16 / Q8_0 / Q4_K / Q5_K / Q6_K / Q5_0 / Q5_1 / IQ4_NL. The Vulkan backend accepts routed
+gate and up weights in Q4_K, Q5_K, Q6_K or Q8_0. Down projections also support Q5_1.
 
 For the GGUF model the Vulkan backend is built for a machine with much more RAM than VRAM: the dense weights
 (~5.5 GB) and a cache of the most used experts live in VRAM, and the
 CPU computes every other expert straight from the memory-mapped GGUF (72 GB of experts, so plan for ~96 GB of RAM or
 more). Each layer does one GPU round trip, so other programs using the GPU slow it down noticeably. `--threads N`
 sets the CPU threads for the experts (default: one per core).
+
+Set `QW_PAIRED_EXPERTS=1` to try the Vulkan CPU expert path that computes gate and up projections on the
+same worker and applies SwiGLU to each row tile immediately. The default (`0`) runs the projections
+and activation separately. Both settings use full expert routing unless tail skipping is enabled independently.
+
+On the desktop RTX 4090, Vulkan enables GPU token selection and uses a shared expert arena when RAM permits.
+Its draft head proposes from the first 65,536 vocabulary entries after an in-range token and uses the full head
+after a higher token ID. The trunk verifies proposals against the entire vocabulary. Draft acceptance updates
+the draft layer's KV cache directly. The controls below can be set before starting the engine.
+
+| Setting | Behavior |
+|---|---|
+| `QW_GPU_SELECT=1` | Reduces draft logits to a token and softmax confidence on the GPU. Greedy decode and verification return one winner per row. Sampling and evaluation retain full logits. |
+| `QW_DRAFT_VOCAB=N` | Size of the draft vocabulary prefix. Set `0` for full-vocabulary proposals. Other GPUs default to `0`. |
+| `QW_PROJECT_QSA=1` | Projects sparse-attention keys and queries on the GPU for supported prompt batches. CPU block selection overlaps the main attention projections. |
+| `QW_GPU_ROUTE=1` | Builds resident expert groups and token row indices on the GPU for short decode windows. Used with full routing and with direct expert copies off. |
+| `QW_SHARED_ARENA=1` | Lets CPU workers read native-layout expert weights from the same host arena used for GPU transfers. Q8 CPU rows still use their original GGUF layout. The memory check includes those rows and space for the source layer being packed. Existing `QW_DIRECT` and `QW_DIRECT_FRAC` settings control missed-expert transfers. |
+| `QW_WINDOW_TIMING=1` | Prints seconds spent in each stage of a short trunk pass, including command recording, expert work, and output handling. |
+| `QW_CLASS_PROFILE=1` | Divides the expert-cache byte budget between weight formats by ranked expert usage. Uses the standard allocation until an expert profile is available. |
+| `QW_SUFFIX_DRAFT=N` | On a repeated sequence of at least four tokens, tries its earlier continuation as a draft. Use `1` for the normal verification window or up to `7` for longer matches on Vulkan. The trunk verifies every proposal. `--draft` controls the MTP head's lookahead. |
+| `QW_DIRECT=N` | Caps missed experts transferred per layer when using the host expert arena. The default is 16 during decode. For 128–1,023 prompt rows on the desktop RTX 4090 with the 125B model, the default rises to as many as 128. An explicit value overrides this adjustment. Transfers beyond the temporary buffer capacity require a resident cache slot. |
 
 The expert cache takes the VRAM that is free on the card when the engine starts, less a 2 GB margin (on NVIDIA under
 Windows, where the driver reports what all programs use; elsewhere 6 GB). `--expert-cache MB` caps it, 0 = none. It
@@ -120,8 +148,9 @@ of the expert cache.
 Speculative decoding: with the model's MTP draft head (`mtp-*.gguf` one directory above the shards, where setup puts
 it) the Vulkan backend drafts up to 3 tokens per pass (`--draft N`, 0 = off) and verifies them together. A drafted
 token is kept only when it equals the token sampled from the model's own logits at that position, so the output is
-the same as without drafting (identical with `--greedy`); the recurrent state is rolled back to a per-token snapshot
-when a draft is rejected. Once the dense part is amortized this way, the speed is bound by how fast the CPU can
+sampled from the verification logits. At nearly tied scores, batching or moving an expert between CPU and GPU can
+change a greedy choice. The engine restores the recurrent state from a per-token snapshot when it rejects a draft.
+Once the dense part is amortized this way, the speed is bound by how fast the CPU can
 stream the non-cached experts from RAM, so a larger `--expert-cache` helps if VRAM is free.
 
 With enough free RAM (twice the experts' size plus 8 GB, about 160 GB for this model) the GPU backends keep every

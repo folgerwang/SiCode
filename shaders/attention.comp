@@ -18,6 +18,10 @@ layout(push_constant) uniform PC {
     uint64_t mask;
     uint cr, mask_words;
 #endif
+#ifdef PAGED_KV
+    uint64_t hkcache, hvcache, blk_table;
+    uint kv_blk;
+#endif
 } pc;
 
 shared float sm[8], sl[8];
@@ -42,8 +46,18 @@ void main() {
         if (j < tail && (mask.v[blk >> 5] & (1u << (blk & 31u))) == 0u) continue;
 #endif
 #ifdef KV16
+#ifdef PAGED_KV
+        const uint kblk = j / pc.kv_blk;
+        const uint kent = U32(pc.blk_table).v[kblk];
+        const bool in_host = (kent & 0x80000000u) != 0u;
+        const uint phys_j = (in_host ? kblk : kent) * pc.kv_blk + (j % pc.kv_blk);
+        const uint64_t off = uint64_t(phys_j * pc.n_kv + kvh) * (D * 2u);
+        const uvec4 kw = U4((in_host ? pc.hkcache : pc.kcache) + off).v[lane];
+        const uvec4 vw = U4((in_host ? pc.hvcache : pc.vcache) + off).v[lane];
+#else
         const uint64_t off = uint64_t(j * pc.n_kv + kvh) * (D * 2u);
         const uvec4 kw = U4(pc.kcache + off).v[lane], vw = U4(pc.vcache + off).v[lane];
+#endif
         const vec4 ka = vec4(unpackHalf2x16(kw.x), unpackHalf2x16(kw.y)), kb = vec4(unpackHalf2x16(kw.z), unpackHalf2x16(kw.w));
         const vec4 va = vec4(unpackHalf2x16(vw.x), unpackHalf2x16(vw.y)), vb = vec4(unpackHalf2x16(vw.z), unpackHalf2x16(vw.w));
 #else

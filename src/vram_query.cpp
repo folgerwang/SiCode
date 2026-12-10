@@ -12,6 +12,20 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+// The shared expert arena now owns a copy. Trim whole pages of the read-only GGUF
+// mapping from this process's working set; the mapping stays valid for fallback.
+void qw_release_mapped_pages(const void* data, size_t bytes) {
+    static const uintptr_t page_size = [] {
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        return static_cast<uintptr_t>(info.dwPageSize);
+    }();
+    const uintptr_t address = reinterpret_cast<uintptr_t>(data);
+    const uintptr_t begin = (address + page_size - 1) & ~(page_size - 1);
+    const uintptr_t end = (address + bytes) & ~(page_size - 1);
+    if (end > begin) VirtualUnlock(reinterpret_cast<void*>(begin), end - begin);
+}
+
 uint64_t qw_system_free_vram(const char* device_name) {
     HMODULE h = LoadLibraryA("nvml.dll");
     if (!h) return 0;
@@ -55,6 +69,7 @@ uint64_t qw_available_ram() {
 }
 #else
 #include <unistd.h>
+void qw_release_mapped_pages(const void*, size_t) {}
 uint64_t qw_system_free_vram(const char*) { return 0; }
 uint64_t qw_available_ram() {
     const long pages = sysconf(_SC_AVPHYS_PAGES), size = sysconf(_SC_PAGESIZE);

@@ -35,16 +35,21 @@ layout(push_constant) uniform PC {
 } pc;
 #endif
 
-shared float16_t Ws[BM * LDA];  // 5,120 B
+shared uvec4 Ws[BM * LDA / 8];  // 5,120 B
 #ifdef SWIGLU
-shared float16_t Ws2[BM * LDA]; // 5,120 B
+shared uvec4 Ws2[BM * LDA / 8]; // 5,120 B
 #endif
-shared float16_t Xs[BN * LDA];  // 5,120 B (pure fp16 activations)
+shared uvec4 Xs[BN * LDA / 8];  // 5,120 B (pure fp16 activations)
 shared float Cs[32 * LDC];      // 8,704 B (32 tokens per flush pass; total 18.5 KB dense / 23.5 KB SWIGLU)
 
 #define MatA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MatB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define MatC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+// Pack the eight weights or activations owned by one lane into one shared-memory store.
+uvec4 pack8(vec4 a, vec4 b) {
+    return uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+}
 
 void main() {
     const uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID;
@@ -87,36 +92,27 @@ void main() {
         {
             vec4 a, b;
             decode8(w1, s1, cols, wrow, (k0 + lk) >> 3, a, b);
-            [[unroll]] for (uint j = 0; j < 4u; j++) {
-                Ws[base + j] = float16_t(a[j]);
-                Ws[base + 4u + j] = float16_t(b[j]);
-            }
+            Ws[base / 8u] = pack8(a, b);
 #ifdef SWIGLU
             vec4 a2, b2;
             decode8(w2, s2, cols, wrow, (k0 + lk) >> 3, a2, b2);
-            [[unroll]] for (uint j = 0; j < 4u; j++) {
-                Ws2[base + j] = float16_t(a2[j]);
-                Ws2[base + 4u + j] = float16_t(b2[j]);
-            }
+            Ws2[base / 8u] = pack8(a2, b2);
 #endif
             vec4 x0 = vec4(0.0), x1 = vec4(0.0);
             if (tok_ok) { x0 = xs.v[(k0 + lk) / 4u]; x1 = xs.v[(k0 + lk) / 4u + 1u]; }
-            [[unroll]] for (uint j = 0; j < 4u; j++) {
-                Xs[base + j] = float16_t(x0[j]);
-                Xs[base + 4u + j] = float16_t(x1[j]);
-            }
+            Xs[base / 8u] = pack8(x0, x1);
         }
         barrier();
         [[unroll]] for (uint kk = 0; kk < BK; kk += 16u) {
             MatA a;
-            coopMatLoad(a, Ws, rb * 16u * LDA + kk, LDA, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a, Ws, (rb * 16u * LDA + kk) / 8u, LDA / 8u, gl_CooperativeMatrixLayoutRowMajor);
 #ifdef SWIGLU
             MatA a2;
-            coopMatLoad(a2, Ws2, rb * 16u * LDA + kk, LDA, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a2, Ws2, (rb * 16u * LDA + kk) / 8u, LDA / 8u, gl_CooperativeMatrixLayoutRowMajor);
 #endif
             [[unroll]] for (uint j = 0; j < 2u; j++) {
                 MatB b;
-                coopMatLoad(b, Xs, (tb0 + j) * 16u * LDA + kk, LDA, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b, Xs, ((tb0 + j) * 16u * LDA + kk) / 8u, LDA / 8u, gl_CooperativeMatrixLayoutColumnMajor);
                 acc[j] = coopMatMulAdd(a, b, acc[j]);
 #ifdef SWIGLU
                 acc2[j] = coopMatMulAdd(a2, b, acc2[j]);
@@ -131,6 +127,15 @@ void main() {
 #ifdef SWIGLU
         for (int i = 0; i < acc[j].length(); i++) acc[j][i] = silu(acc[j][i]) * acc2[j][i];
 #endif
+        if (ntok == BN
+#ifndef EXPERT
+            && pc.post == 0u
+#endif
+        ) {
+            uint dst = (out0 + (tb0 + j) * 16u) * pc.y_stride + r0 + rb * 16u;
+            coopMatStore(acc[j], F32(pc.y).v, dst, pc.y_stride, gl_CooperativeMatrixLayoutColumnMajor);
+            continue;
+        }
         coopMatStore(acc[j], Cs, tb_half * 16u * LDC + rb * 16u, LDC, gl_CooperativeMatrixLayoutColumnMajor);
         barrier();
         for (uint i = tid; i < BM * 32u; i += 256u) {

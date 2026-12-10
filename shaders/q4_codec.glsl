@@ -20,6 +20,14 @@ uvec2 scale_min(uvec3 sc, uint j) {
     return uvec2((b & 15u) | ((kbyte(sc, j - 4u) >> 6) << 4), (b >> 4) | ((kbyte(sc, j) >> 6) << 4));
 }
 
+#ifdef C_Q6K
+// Q6_K superblocks are 210 bytes, so alternate blocks start halfway through a word.
+uint q6_word(U32 data, uint offset) {
+    uint lo = data.v[offset >> 2u];
+    if ((offset & 2u) == 0u) return lo;
+    return (lo >> 16u) | (data.v[(offset >> 2u) + 1u] << 16u);
+}
+#endif
 void decode8(uint64_t w, uint64_t s, uint cols, uint row, uint u, out vec4 a0, out vec4 a1) {
 #if defined(C_Q8)
     const uvec2 wv = U2(w).v[row * (cols >> 3) + u];
@@ -31,6 +39,20 @@ void decode8(uint64_t w, uint64_t s, uint cols, uint row, uint u, out vec4 a0, o
     const uint b = row * (cols >> 2) + u * 2u;
     a0 = W.v[b];
     a1 = W.v[b + 1u];
+#elif defined(C_Q6K)
+    U32 data = U32(w);
+    uint block = (row * (cols / 256u) + u / 32u) * 210u;
+    uint i = (u % 32u) * 8u, half_block = i / 128u, group = (i / 32u) & 3u;
+    uint low = block + half_block * 64u + (group & 1u) * 32u + i % 32u;
+    uint high = block + 128u + half_block * 32u + i % 32u;
+    uint sc = block + 192u + i / 16u;
+    int signed_sc = bitfieldExtract(int(data.v[sc >> 2u]), int(sc & 3u) * 8, 8);
+    uint d = block + 208u;
+    float scale = unpackHalf2x16(data.v[d >> 2u])[(d & 2u) >> 1u] * float(signed_sc);
+    uvec4 shifts = uvec4(0u, 8u, 16u, 24u) + group * 2u;
+    uint shift_low = (group >> 1u) * 4u;
+    a0 = (nib4(q6_word(data, low), shift_low) + vec4((uvec4(q6_word(data, high)) >> shifts) & 3u) * 16.0 - 32.0) * scale;
+    a1 = (nib4(q6_word(data, low + 4u), shift_low) + vec4((uvec4(q6_word(data, high + 4u)) >> shifts) & 3u) * 16.0 - 32.0) * scale;
 #elif defined(C_Q51)
     // block: d, m (f16) | qh (u32) | 16 bytes of nibbles; weights 0..15 are the low nibbles, 16..31 the high ones
     U32 W = U32(w);

@@ -1,0 +1,53 @@
+// Normalize index projections and split each FP32 vector into two FP16 operands.
+#version 460
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t q, k, prior, queries, keys, wq, wk, rope;
+    uint pos, n, cr, rope_dim;
+    float eps;
+} pc;
+shared float sums[4], normed[128];
+void main() {
+    uint t = gl_WorkGroupID.x, h = gl_WorkGroupID.y, i = gl_LocalInvocationID.x;
+    bool key = h == 4u;
+    uint blocks = (pc.pos + pc.n) / pc.cr;
+    uint count = key ? blocks : pc.n;
+    if (t >= ((count + 15u) & ~15u)) return;
+    uint position = key ? t * pc.cr : pc.pos + t;
+    float x = 0.0;
+    if (t < count) {
+        if (key && position < pc.pos) {
+            x = F32(pc.prior).v[t * 128u + i]; // normalized and rotated by an earlier pass
+        } else {
+            if (key) {
+                for (uint j = 0; j < pc.cr; ++j)
+                    x += F32(pc.k).v[(position - pc.pos + j) * 128u + i] / float(pc.cr);
+            } else x = F32(pc.q).v[(t * 4u + h) * 128u + i];
+            float sum = subgroupAdd(x*x);
+            if (subgroupElect()) sums[gl_SubgroupID] = sum;
+            barrier();
+            normed[i] = x * inversesqrt((sums[0]+sums[1]+sums[2]+sums[3])/128.0 + pc.eps)
+                          * F32(key ? pc.wk : pc.wq).v[i];
+            barrier();
+            x = normed[i];
+            if (i < pc.rope_dim) {
+                uint halfdim = pc.rope_dim / 2u, f = i % halfdim;
+                uint at = position * pc.rope_dim + 2u * f;
+                float a = normed[f], b = normed[f+halfdim], c = F32(pc.rope).v[at], s = F32(pc.rope).v[at+1u];
+                x = i < halfdim ? a*c - b*s : b*c + a*s;
+            }
+        }
+    }
+    barrier(); // all rotated components have read their partners
+    normed[i] = x;
+    barrier();
+    if (i < 64u) {
+        vec2 pair = vec2(normed[2u*i], normed[2u*i+1u]);
+        uint hi = packHalf2x16(pair);
+        U32W dst = U32W(key ? pc.keys : pc.queries);
+        uint offset = (key ? t : t*4u+h) * 128u + i;
+        dst.v[offset] = hi;
+        dst.v[offset+64u] = packHalf2x16(pair-unpackHalf2x16(hi));
+    }
+}

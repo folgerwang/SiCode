@@ -245,7 +245,7 @@ float dot_q5_1(const uint8_t* p, const float* x, const float* xs, int cols) {
 
 constexpr int RB = 4;  // rows per block
 
-void run_block(const Job& j, int r0, std::vector<float>& buf) {
+void project_block(const Job& j, int r0, std::vector<float>& buf) {
     const GMat& m = *j.m;
     const int cols = m.cols, rows = m.rows, nr = std::min(RB, rows - r0);
     if (j.n <= 3) {  // few tokens (decode, sparse experts): the decoded row stays in L1
@@ -286,6 +286,28 @@ void run_block(const Job& j, int r0, std::vector<float>& buf) {
     ck::gemm_block(buf.data(), nr, j.x, j.n, cols, j.y, rows, r0);
 }
 
+constexpr int TOKEN_TILE = 64;
+
+void run_block(const Job& j, int r0, std::vector<float>& buf) {
+    if (!j.up) {
+        project_block(j, r0, buf);
+        return;
+    }
+    // Keep both projections of this row tile on the worker until SwiGLU is complete.
+    const int nr = std::min(RB, j.m->rows - r0);
+    GMat gate = *j.m, up = *j.up;
+    gate.data = gate.row(r0);
+    up.data = up.row(r0);
+    gate.rows = up.rows = nr;
+    float gates[TOKEN_TILE * RB], ups[TOKEN_TILE * RB];
+    project_block({&gate, j.x, gates, j.n, j.xsum}, 0, buf);
+    project_block({&up, j.x, ups, j.n, j.xsum}, 0, buf);
+    for (int t = 0; t < j.n; t++) {
+        float* y = j.y + (size_t)t * j.m->rows + r0;
+        for (int r = 0; r < nr; r++) y[r] = ck::silu(gates[t * nr + r]) * ups[t * nr + r];
+    }
+}
+
 }  // namespace
 
 void dequant_row(GType type, const uint8_t* src, int cols, float* out) {
@@ -300,6 +322,17 @@ void dequant_row(GType type, const uint8_t* src, int cols, float* out) {
             }
             break;
         case GType::Q8_0: dq_q8_0(src, cols, out); break;
+        case GType::Q5_0:
+            for (int j = 0; j < cols; j += 32, src += 22) {
+                const float scale = h2f(src);
+                uint32_t high;
+                std::memcpy(&high, src + 2, sizeof(high));
+                for (int i = 0; i < 32; ++i) {
+                    const int low = (src[6 + i % 16] >> (i < 16 ? 0 : 4)) & 15;
+                    out[j + i] = scale * (int(low | (((high >> i) & 1u) << 4)) - 16);
+                }
+            }
+            break;
         case GType::Q5_1: dq_q5_1(src, cols, out); break;
         case GType::IQ4_NL: dq_iq4_nl(src, cols, out); break;
         case GType::Q4_K: dq_q45_k(src, cols, out, false); break;
@@ -372,15 +405,15 @@ void run_jobs(ThreadPool& pool, const std::vector<Job>& jobs_in) {
             while (blk >= start[j + 1]) j++;
             const Job& job = jobs[j];
             const int64_t end = std::min(e, start[j + 1]);
-            if (job.n <= 64) {
+            if (job.n <= TOKEN_TILE) {
                 for (; blk < end; blk++) run_block(job, (int)(blk - start[j]) * RB, buf);
                 continue;
             }
             // Many tokens: sweep a 64-token chunk (kept in L2) across all of this thread's row blocks.
             const int cols = job.m->cols, rows = job.m->rows;
-            for (int t0 = 0; t0 < job.n; t0 += 64) {
+            for (int t0 = 0; t0 < job.n; t0 += TOKEN_TILE) {
                 Job sub = job;
-                sub.n = std::min(64, job.n - t0);
+                sub.n = std::min(TOKEN_TILE, job.n - t0);
                 sub.x = job.x + (size_t)t0 * cols;
                 sub.y = job.y + (size_t)t0 * rows;
                 for (int64_t k = blk; k < end; k++) run_block(sub, (int)(k - start[j]) * RB, buf);
