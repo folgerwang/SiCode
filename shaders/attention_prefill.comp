@@ -10,6 +10,10 @@ layout(push_constant) uniform PC {
     uint64_t q, k, v, gate, output_, mask;
     uint pos, heads, kv_heads, cr, mask_words;
     float scale;
+#ifdef PAGED_KV
+    uint64_t hk, hv, blk_table;
+    uint kv_blk;
+#endif
 } pc;
 #define A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -21,7 +25,6 @@ shared float tile[16 * 64];
 shared uint probs[16 * 32];
 #ifdef SELECTED
 // One query and its grouped query heads share the same selected keys and values.
-// One extra vector per row staggers the banks used by adjacent keys.
 const uint gatherStride = 33u;
 shared uvec4 gathered[64 * gatherStride];
 shared uint physical[64];
@@ -54,10 +57,8 @@ void main() {
     [[unroll]] for (int i = 0; i < 4; ++i) { m[i] = -1e30; l[i] = 0.0; outmat[i] = C(0.0); }
     barrier();
 #ifdef SELECTED
-    // All selected key tiles use the same 16 query fragments.
     A queryTile[16];
-    [[unroll]] for (uint i = 0; i < 16u; ++i)
-        coopMatLoad(queryTile[i], queries, i * 2u, 32u, ROW);
+    [[unroll]] for (uint i = 0; i < 16u; ++i) coopMatLoad(queryTile[i], queries, i * 2u, 32u, ROW);
 #endif
     for (uint kb = 0; kb < end; kb += 64u) {
 #ifdef SELECTED
@@ -65,27 +66,57 @@ void main() {
             uint index = min(kb + tid, end - 1u), block = index / pc.cr;
             if (blocks > selected)
                 block = block < selected ? U32(pc.mask).v[t0 * pc.mask_words + block] : blocks;
+#ifdef PAGED_KV
+            uint kpos = block * pc.cr + index % pc.cr;
+            uint kblk = kpos / pc.kv_blk;
+            uint kent = U32(pc.blk_table).v[kblk];
+            bool in_host = (kent & 0x80000000u) != 0u;
+            uint phys = (in_host ? kblk : kent) * pc.kv_blk + (kpos % pc.kv_blk);
+            physical[tid] = phys | (in_host ? 0x80000000u : 0u);
+#else
             physical[tid] = block * pc.cr + index % pc.cr;
+#endif
         }
         barrier();
-        for (uint i = tid; i < 64u * 32u; i += 128u)
+        for (uint i = tid; i < 64u * 32u; i += 128u) {
+#ifdef PAGED_KV
+            uint pinfo = physical[i / 32u];
+            uint prow = pinfo & 0x7fffffffu;
+            uint64_t kbase = (pinfo & 0x80000000u) != 0u ? pc.hk : pc.k;
+            gathered[(i / 32u) * gatherStride + i % 32u] = U4(kbase).v[(prow * pc.kv_heads + kvh) * 32u + i % 32u];
+#else
             gathered[(i / 32u) * gatherStride + i % 32u] = U4(pc.k).v[(physical[i / 32u] * pc.kv_heads + kvh) * 32u + i % 32u];
+#endif
+        }
         barrier();
 #endif
         uint key = kb + sg * 16u;
         C scores = C(0.0);
         if (key < end) {
+#ifdef PAGED_KV
+#ifndef SELECTED
+            uint kblk = key / pc.kv_blk;
+            uint kent = U32(pc.blk_table).v[kblk];
+            bool in_host = (kent & 0x80000000u) != 0u;
+            uint phys_key = (in_host ? kblk : kent) * pc.kv_blk + (key % pc.kv_blk);
+            uint64_t kbase = in_host ? pc.hk : pc.k;
+#endif
+#endif
             [[unroll]] for (uint d = 0; d < 256u; d += 16u) {
-                B b;
+                A a; B b;
+                #ifdef SELECTED
+                a = queryTile[d / 16u];
+#else
+                coopMatLoad(a, queries, d / 8u, 32u, ROW);
+#endif
 #ifdef SELECTED
                 coopMatLoad(b, gathered, sg * 16u * gatherStride + d / 8u, gatherStride, COL);
-                scores = coopMatMulAdd(queryTile[d / 16u], b, scores);
+#elif defined(PAGED_KV)
+                coopMatLoad(b, U4(kbase).v, (phys_key * pc.kv_heads + kvh) * 32u + d / 8u, pc.kv_heads * 32u, COL);
 #else
-                A a;
-                coopMatLoad(a, queries, d / 8u, 32u, ROW);
                 coopMatLoad(b, U4(pc.k).v, (key * pc.kv_heads + kvh) * 32u + d / 8u, pc.kv_heads * 32u, COL);
-                scores = coopMatMulAdd(a, b, scores);
 #endif
+                scores = coopMatMulAdd(a, b, scores);
             }
         }
         coopMatStore(scores, tile, sg * 16u, 64u, ROW);
@@ -121,8 +152,16 @@ void main() {
         }
         barrier();
 #ifdef SELECTED
-        for (uint i = tid; i < 64u * 32u; i += 128u)
+        for (uint i = tid; i < 64u * 32u; i += 128u) {
+#ifdef PAGED_KV
+            uint pinfo = physical[i / 32u];
+            uint prow = pinfo & 0x7fffffffu;
+            uint64_t vbase = (pinfo & 0x80000000u) != 0u ? pc.hv : pc.v;
+            gathered[(i / 32u) * gatherStride + i % 32u] = U4(vbase).v[(prow * pc.kv_heads + kvh) * 32u + i % 32u];
+#else
             gathered[(i / 32u) * gatherStride + i % 32u] = U4(pc.v).v[(physical[i / 32u] * pc.kv_heads + kvh) * 32u + i % 32u];
+#endif
+        }
         barrier();
 #endif
         C factor;
@@ -131,11 +170,22 @@ void main() {
         for (uint k = 0; k < 64u && kb + k < end; k += 16u) {
             A p;
             coopMatLoad(p, probs, k / 2u, 32u, ROW);
+#ifdef PAGED_KV
+#ifndef SELECTED
+            uint vblk = (kb + k) / pc.kv_blk;
+            uint vent = U32(pc.blk_table).v[vblk];
+            bool vin_host = (vent & 0x80000000u) != 0u;
+            uint phys_vk = (vin_host ? vblk : vent) * pc.kv_blk + ((kb + k) % pc.kv_blk);
+            uint64_t vbase = vin_host ? pc.hv : pc.v;
+#endif
+#endif
             [[unroll]] for (uint j = 0; j < 4u; ++j) {
                 B v;
                 uint d = (sg * 4u + j) * 16u;
 #ifdef SELECTED
                 coopMatLoad(v, gathered, k * gatherStride + d / 8u, gatherStride, ROW);
+#elif defined(PAGED_KV)
+                coopMatLoad(v, U4(vbase).v, (phys_vk * pc.kv_heads + kvh) * 32u + d / 8u, pc.kv_heads * 32u, ROW);
 #else
                 coopMatLoad(v, U4(pc.v).v, ((kb + k) * pc.kv_heads + kvh) * 32u + d / 8u, pc.kv_heads * 32u, ROW);
 #endif

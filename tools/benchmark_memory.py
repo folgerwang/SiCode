@@ -169,7 +169,7 @@ def main():
         tokenizer = Tokenizer.from_file(str(args.tokenizer))
     out = args.output
     out.parent.mkdir(parents=True, exist_ok=True)
-    settings = ("QW_ARENA", "QW_MMQ", "QW_MMQ_PACK", "QW_ATTN_I8", "QW_STREAM_MIN", "QW_STREAM_CHUNK",
+    settings = ("QW_ARENA", "QW_MMQ", "QW_MMQ_PACK", "QW_ATTN_I8", "QW_KV_BITS", "QW_KV_PAGED", "QW_KV_PAGES", "QW_STREAM_MIN", "QW_STREAM_CHUNK",
                 "QW_SPARSE_PROMPT", "QW_TAIL_SKIP", "QW_PROFILE", "STRATA_NV_CHUNK", "STRATA_PLE_AUTO_RAM",
                 "STRATA_ROUTE_TAIL_SKIP", "STRATA_MMQ_KQ")
     report = {"engine": args.engine, "command": command, "platform": platform.platform(),

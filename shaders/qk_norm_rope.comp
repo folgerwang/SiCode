@@ -11,6 +11,10 @@ layout(push_constant) uniform PC {
     uint64_t qg, k, v, q_out, kcache, vcache, qn, kn, rope;  // rope: [pos][rope_dim/2] of (cos, sin)
     uint pos, n_heads, n_kv, rope_dim;
     float eps;
+#ifdef PAGED_KV
+    uint kv_blk;
+    uint64_t hkcache, hvcache, blk_table;
+#endif
 } pc;
 
 shared float sh[D];
@@ -22,6 +26,23 @@ shared float sk[D];
 shared vec2 peak32[8];
 #endif
 shared float red[8];
+#ifdef KV_BITS
+#include "kv_quant.glsl"
+#extension GL_KHR_shader_subgroup_shuffle : require
+void writeGroup(uint64_t dst, uint group, float x) {
+    float lo = subgroupMin(x), hi = subgroupMax(x);
+    float stepSize = (hi - lo) / float(KV_LEVELS);
+    uint q = stepSize > 0.0 ? uint(clamp(roundEven((x - lo) / stepSize), 0.0, float(KV_LEVELS))) : 0u;
+    uint lane = gl_SubgroupInvocationID;
+    uint base = group * KV_WORDS;
+    if (lane == 0u) U32W(dst).v[base] = packHalf2x16(vec2(stepSize, lo));
+    const uint perWord = 32u / KV_BITS;
+    uint word = q;
+    [[unroll]] for (uint i = 1; i < perWord; i++)
+        word |= subgroupShuffleXor(q, i) << (i * KV_BITS);
+    if (lane % perWord == 0u) U32W(dst).v[base + 1u + lane / perWord] = word;
+}
+#endif
 
 void main() {
     const uint t = gl_WorkGroupID.x, hh = gl_WorkGroupID.y, d = gl_LocalInvocationID.x;
@@ -70,15 +91,39 @@ void main() {
             U32W(pc.vcache).v[at] = packHalf2x16(vec2(peak.y, next.y) / 127.0);
         }
     }
+#elif defined(KV_BITS)
+    if (is_q) {
+        F32(pc.q_out).v[(t * pc.n_heads + h) * D + d] = y;
+    } else {
+        uint block = p / pc.kv_blk, entry = U32(pc.blk_table).v[block];
+        bool host = (entry & 0x80000000u) != 0u;
+        uint phys = (host ? block : entry) * pc.kv_blk + p % pc.kv_blk;
+        uint group = (phys * pc.n_kv + h) * 8u + d / 32u;
+        writeGroup(host ? pc.hkcache : pc.kcache, group, y);
+        writeGroup(host ? pc.hvcache : pc.vcache, group, F32(pc.v).v[(t * pc.n_kv + h) * D + d]);
+    }
 #elif defined(KV16)
     sk[d] = y;
     barrier();
     if (is_q) {
         F32(pc.q_out).v[(t * pc.n_heads + h) * D + d] = y;
     } else if ((d & 1u) == 0u) {
-        const uint ci = ((p * pc.n_kv + h) * D + d) / 2u, vi = (t * pc.n_kv + h) * D + d;
-        U32W(pc.kcache).v[ci] = packHalf2x16(vec2(y, sk[d + 1u]));
-        U32W(pc.vcache).v[ci] = packHalf2x16(vec2(F32(pc.v).v[vi], F32(pc.v).v[vi + 1u]));
+        const uint vi = (t * pc.n_kv + h) * D + d;
+        const uint kp = packHalf2x16(vec2(y, sk[d + 1u]));
+        const uint vp = packHalf2x16(vec2(F32(pc.v).v[vi], F32(pc.v).v[vi + 1u]));
+#ifdef PAGED_KV
+        const uint blk = p / pc.kv_blk;
+        const uint ent = U32(pc.blk_table).v[blk];
+        const bool in_host = (ent & 0x80000000u) != 0u;
+        const uint phys_p = (in_host ? blk : ent) * pc.kv_blk + (p % pc.kv_blk);
+        const uint ci = ((phys_p * pc.n_kv + h) * D + d) / 2u;
+        U32W(in_host ? pc.hkcache : pc.kcache).v[ci] = kp;
+        U32W(in_host ? pc.hvcache : pc.vcache).v[ci] = vp;
+#else
+        const uint ci = ((p * pc.n_kv + h) * D + d) / 2u;
+        U32W(pc.kcache).v[ci] = kp;
+        U32W(pc.vcache).v[ci] = vp;
+#endif
     }
 #else
     if (is_q) {

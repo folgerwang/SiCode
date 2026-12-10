@@ -24,6 +24,7 @@
 int q4_draft_token(const float* logits, int vocab);
 
 struct Q4Config {
+    bool embedded_mtp = false;
     int hidden = 0, n_layers = 0, vocab = 0;
     float rms_eps = 1e-6f;
     // full attention

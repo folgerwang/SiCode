@@ -39,7 +39,8 @@ if target == "tiny":
     model = os.path.join(root, "build", "tiny-qwen4exp.gguf")
     subprocess.check_call([sys.executable, os.path.join(root, "tests", "make_tiny_gguf.py"), model], stdout=subprocess.DEVNULL)
     rnd = random.Random(7)
-    for n in (18, 90, 300):
+    # The 527-token case exercises long-prompt DeltaNet and its partial final tile.
+    for n in (18, 90, 300, 527):
         ids = [rnd.randrange(0, 512) for _ in range(n)]
         if n > 60: ids[20] = ids[21] = ids[55] = 256  # EOS inside the PLE n-gram window
         ids = ",".join(map(str, ids))
@@ -48,7 +49,7 @@ if target == "tiny":
         if len(ref) != 10: sys.exit("reference failed:\n" + r.stderr[-3000:])
         for be in backends:
             for sp in (0, 3, n // 2):
-                ok &= compare(f"{be:7s} tiny n={n:3d} split={sp:3d}", run(model, be, ids, sp, 512), ref, 0.002)
+                ok &= compare(f"{be:7s} tiny n={n:3d} split={sp:3d}", run(model, be, ids, sp, max(512, n)), ref, 0.002)
 else:
     cases = [("short", "tests/eval_ids.txt", [0, 5]), ("long", "tests/eval_long_ids.txt", [0, 3])]
     for name, ids_f, splits in cases:

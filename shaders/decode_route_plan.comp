@@ -1,0 +1,50 @@
+// Plan a small decode window. A workgroup covers all selections. Each expert
+// owns consecutive rows in ascending expert order, with ties in token order.
+#version 460
+#include "common.glsl"
+layout(local_size_x = 128) in;
+struct Entry { uint64_t base; uint start, count; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Entries { Entry v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Locations { uint64_t v[]; };
+layout(push_constant) uniform PC {
+    uint64_t ids, loc, entries, tokens, result;
+    uint count, top_k;
+} pc;
+shared uint expert[128], first[128];
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint e = 0xffffffffu;
+    uint64_t base = 0;
+    if (i < pc.count) {
+        e = U32(pc.ids).v[i];
+        base = Locations(pc.loc).v[e];
+    }
+    expert[i] = base != 0 ? e : 0xffffffffu;
+    barrier();
+    uint rank = 0;
+    if (base != 0) for (uint j = 0; j < i; j++) if (expert[j] == e) rank++;
+    first[i] = base != 0 && rank == 0 ? 1 : 0;
+    barrier();
+    if (i == 0) {
+        uint rows = 0, entries = 0;
+        for (uint j = 0; j < pc.count; j++) {
+            if (expert[j] != 0xffffffffu) rows++;
+            entries += first[j];
+        }
+        U32W(pc.result).v[0] = rows;
+        U32W(pc.result).v[1] = entries;
+    }
+    if (i >= pc.count) return;
+    uint row = 0xffffffffu;
+    if (base != 0) {
+        uint start = 0, idx = 0, size = 0;
+        for (uint j = 0; j < pc.count; j++) {
+            if (expert[j] < e) { start++; idx += first[j]; }
+            if (expert[j] == e) size++;
+        }
+        if (rank == 0) Entries(pc.entries).v[idx] = Entry(base, start, size);
+        row = start + rank;
+        U32W(pc.tokens).v[row] = i / pc.top_k;
+    }
+    U32W(pc.result).v[2 + i] = row;
+}

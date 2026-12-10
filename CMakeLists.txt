@@ -60,7 +60,10 @@ if(QW_VULKAN)
         "qk_norm_rope|qk_norm_rope.comp|"
         "attention|attention.comp|"
         "moe_combine|moe_combine.comp|"
+        "moe_route_handoff|moe_route.comp|-DHANDOFF"
         "moe_route|moe_route.comp|"
+        "decode_route_plan|decode_route_plan.comp|"
+        "token_select|token_select.comp|"
         "moe_group|moe_group.comp|"
         "attn_combine|attn_combine.comp|"
         "comb_weights|comb_weights.comp|"
@@ -73,6 +76,11 @@ if(QW_VULKAN)
         "gemm_coop_expert|gemm_coop.comp|-DEXPERT"
         "gemm_coop_expert_swiglu|gemm_coop.comp|-DEXPERT -DSWIGLU"
         # qwen4exp (GGUF quantization codecs, hyper-connections, PLE, QSA)
+        "q4_matmul_alpha_beta|q4_matmul.comp|-DC_F32 -DWIDE -DALPHA_BETA"
+        "q4_matmul_q8_decode1|q4_matmul.comp|-DC_Q8 -DDECODE_ROWS=1"
+        "q4_matmul_q8_decode2|q4_matmul.comp|-DC_Q8 -DDECODE_ROWS=2"
+        "q4_matmul_q8_decode3|q4_matmul.comp|-DC_Q8 -DDECODE_ROWS=3"
+        "q4_matmul_q8_decode4|q4_matmul.comp|-DC_Q8 -DDECODE_ROWS=4"
         "q4_matmul_q8|q4_matmul.comp|-DC_Q8"
         "q4_matmul_q6k|q4_matmul.comp|-DC_Q6K"
         "q4_matmul_q8_swiglu|q4_matmul.comp|-DC_Q8 -DSWIGLU"
@@ -102,40 +110,41 @@ if(QW_VULKAN)
         "q4_matmul_wide_dp4a|q4_matmul_dp4a.comp|-DWIDE"
         "q4_expert_q4k_swiglu|q4_matmul.comp|-DC_Q4K -DEXPERT -DSWIGLU"
         "q4_expert_q5k_swiglu|q4_matmul.comp|-DC_Q5K -DEXPERT -DSWIGLU"
+        "q4_expert_q6k_swiglu|q4_matmul.comp|-DC_Q6K -DEXPERT -DSWIGLU"
         "q4_expert_q8_swiglu|q4_matmul.comp|-DC_Q8 -DEXPERT -DSWIGLU"
         "q4_expert_q51|q4_matmul.comp|-DC_Q51 -DEXPERT"
         "q4_expert_q8|q4_matmul.comp|-DC_Q8 -DEXPERT"
         "q4_expert_q4k|q4_matmul.comp|-DC_Q4K -DEXPERT"
         "q4_expert_q5k|q4_matmul.comp|-DC_Q5K -DEXPERT"
         "q4_expert_q6k|q4_matmul.comp|-DC_Q6K -DEXPERT"
-        "q4_expert_q6k_swiglu|q4_matmul.comp|-DC_Q6K -DEXPERT -DSWIGLU"
         "q4_gemm_q8|q4_gemm.comp|-DC_Q8"
         "q4_gemm_q8_swiglu|q4_gemm.comp|-DC_Q8 -DSWIGLU"
         "q4_gemm_f32|q4_gemm.comp|-DC_F32"
         "q4_gemm_f32_swiglu|q4_gemm.comp|-DC_F32 -DSWIGLU"
         "q4_gemm_expert_q4k_swiglu|q4_gemm.comp|-DC_Q4K -DEXPERT -DSWIGLU"
         "q4_gemm_expert_q5k_swiglu|q4_gemm.comp|-DC_Q5K -DEXPERT -DSWIGLU"
+        "q4_gemm_expert_q6k_swiglu|q4_gemm.comp|-DC_Q6K -DEXPERT -DSWIGLU"
         "q4_gemm_expert_q8_swiglu|q4_gemm.comp|-DC_Q8 -DEXPERT -DSWIGLU"
         "q4_gemm_expert_q51|q4_gemm.comp|-DC_Q51 -DEXPERT"
         "q4_gemm_expert_q8|q4_gemm.comp|-DC_Q8 -DEXPERT"
         "q4_gemm_expert_q4k|q4_gemm.comp|-DC_Q4K -DEXPERT"
         "q4_gemm_expert_q5k|q4_gemm.comp|-DC_Q5K -DEXPERT"
         "q4_gemm_expert_q6k|q4_gemm.comp|-DC_Q6K -DEXPERT"
-        "q4_gemm_expert_q6k_swiglu|q4_gemm.comp|-DC_Q6K -DEXPERT -DSWIGLU"
         "q4_gemm_q6k|q4_gemm.comp|-DC_Q6K"
         "q4_gemm_coop_q8|q4_gemm_coop.comp|-DC_Q8"
+        "dense_coop_direct_gemm|dense_tile_gemm.comp|-DDIRECT_TILES"
         "q4_gemm_coop_q8_swiglu|q4_gemm_coop.comp|-DC_Q8 -DSWIGLU"
         "q4_gemm_coop_f32|q4_gemm_coop.comp|-DC_F32"
         "q4_gemm_coop_f32_swiglu|q4_gemm_coop.comp|-DC_F32 -DSWIGLU"
         "q4_gemm_coop_expert_q4k_swiglu|q4_gemm_coop.comp|-DC_Q4K -DEXPERT -DSWIGLU"
         "q4_gemm_coop_expert_q5k_swiglu|q4_gemm_coop.comp|-DC_Q5K -DEXPERT -DSWIGLU"
+        "q4_gemm_coop_expert_q6k_swiglu|q4_gemm_coop.comp|-DC_Q6K -DEXPERT -DSWIGLU"
         "q4_gemm_coop_expert_q8_swiglu|q4_gemm_coop.comp|-DC_Q8 -DEXPERT -DSWIGLU"
         "q4_gemm_coop_expert_q51|q4_gemm_coop.comp|-DC_Q51 -DEXPERT"
         "q4_gemm_coop_expert_q8|q4_gemm_coop.comp|-DC_Q8 -DEXPERT"
         "q4_gemm_coop_expert_q4k|q4_gemm_coop.comp|-DC_Q4K -DEXPERT"
         "q4_gemm_coop_expert_q5k|q4_gemm_coop.comp|-DC_Q5K -DEXPERT"
         "q4_gemm_coop_expert_q6k|q4_gemm_coop.comp|-DC_Q6K -DEXPERT"
-        "q4_gemm_coop_expert_q6k_swiglu|q4_gemm_coop.comp|-DC_Q6K -DEXPERT -DSWIGLU"
         "q4_gemm_coop_q6k|q4_gemm_coop.comp|-DC_Q6K"
         "q4_hc_norm|q4_hc.comp|-DHC_NORM"
         "q4_hc_mix|q4_hc.comp|-DHC_MIX"
@@ -154,8 +163,20 @@ if(QW_VULKAN)
         "qk_norm_rope_kv8|qk_norm_rope.comp|-DKV8"
         "attention_kv8|attention.comp|-DKV8"
         "attention_qsa_kv8|attention.comp|-DQSA -DKV8"
+        "qk_norm_rope_kv16_paged|qk_norm_rope.comp|-DKV16 -DPAGED_KV"
         "attention_kv16|attention.comp|-DKV16"
-        "attention_qsa_kv16|attention.comp|-DQSA -DKV16")
+        "attention_kv16_paged|attention.comp|-DKV16 -DPAGED_KV"
+        "attention_coop_prefill_paged|attention_prefill.comp|-DPAGED_KV"
+        "attention_coop_selected_paged|attention_prefill.comp|-DSELECTED -DPAGED_KV"
+        "attention_qsa_kv16|attention.comp|-DQSA -DKV16"
+        "attention_qsa_kv16_paged|attention.comp|-DQSA -DKV16 -DPAGED_KV")
+    foreach(bits 4 8)
+        list(APPEND QW_SHADERS
+            "qk_norm_rope_kv${bits}_paged|qk_norm_rope.comp|-DKV_BITS=${bits} -DPAGED_KV"
+            "attention_kv${bits}_paged|attention.comp|-DKV_BITS=${bits} -DPAGED_KV"
+            "attention_qsa_kv${bits}_paged|attention.comp|-DKV_BITS=${bits} -DPAGED_KV -DQSA"
+            "kv_expand_${bits}|kv_expand.comp|-DKV_BITS=${bits}")
+    endforeach()
     set(spv_files "")
     set(spv_args "")
     file(GLOB shader_deps ${CMAKE_SOURCE_DIR}/shaders/*)
@@ -178,11 +199,15 @@ if(QW_VULKAN)
     add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/gen/shaders_spv.h
         COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/gen
         COMMAND ${CMAKE_COMMAND} -DOUT=${CMAKE_BINARY_DIR}/gen/shaders_spv.h -DLIST=${CMAKE_BINARY_DIR}/spv_list.txt -P ${CMAKE_SOURCE_DIR}/cmake/embed_spv.cmake
-        DEPENDS ${spv_files} ${CMAKE_SOURCE_DIR}/cmake/embed_spv.cmake VERBATIM)
+        DEPENDS ${spv_files} ${CMAKE_BINARY_DIR}/spv_list.txt ${CMAKE_SOURCE_DIR}/cmake/embed_spv.cmake VERBATIM)
     target_sources(qwen PRIVATE src/vk_backend.cpp src/qwen4_vk.cpp src/vram_query.cpp ${CMAKE_BINARY_DIR}/gen/shaders_spv.h)
     target_include_directories(qwen PRIVATE ${CMAKE_BINARY_DIR}/gen)
     target_compile_definitions(qwen PRIVATE QW_VULKAN=1)
     target_link_libraries(qwen PRIVATE Vulkan::Vulkan)
+
+    add_executable(kv_codec_test EXCLUDE_FROM_ALL tests/kv_codec_test.cpp ${CMAKE_BINARY_DIR}/gen/shaders_spv.h)
+    target_include_directories(kv_codec_test PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+    target_link_libraries(kv_codec_test PRIVATE Vulkan::Vulkan)
 endif()
 
 if(QW_CUDA)

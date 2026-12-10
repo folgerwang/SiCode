@@ -33,11 +33,12 @@ Q4Config Q4Config::load(const Gguf& g) {
 
     Q4Config c;
     c.hidden = u("embedding_length");
-    c.n_layers = u("block_count");
-    // A newer conversion appends the MTP block(s) to the trunk's blocks (nextn_predict_layers, blk.N.nextn.*).
-    if (const GValue* nn = g.find_kv(p + "nextn_predict_layers"); nn && nn->u64 > 0 && nn->u64 < (uint64_t)c.n_layers &&
-        g.find("blk." + std::to_string(c.n_layers - 1) + ".nextn.eh_proj.weight"))
-        c.n_layers -= (int)nn->u64;
+    const int blocks = u("block_count");
+    const int draft_layers = g.find("blk." + std::to_string(blocks - 1) + ".nextn.eh_proj.weight") ? (int)g.kv_num(p + "nextn_predict_layers", 0) : 0;
+    if (draft_layers < 0 || draft_layers > 1 || blocks <= draft_layers)
+        throw std::runtime_error("unsupported GGUF trunk/draft layer count");
+    c.n_layers = blocks - draft_layers;
+    c.embedded_mtp = draft_layers == 1;
     c.vocab = (int)g.kv("tokenizer.ggml.tokens").strs.size();
     c.rms_eps = (float)g.kv_num(p + "attention.layer_norm_rms_epsilon", 1e-6);
     c.n_heads = u("attention.head_count");
@@ -65,7 +66,11 @@ Q4Config Q4Config::load(const Gguf& g) {
     if (c.n_heads % c.n_kv_heads) throw std::runtime_error("unsupported attention head counts");
 
     const int interval = (int)g.kv_num(p + "full_attention_interval", 4);
-    for (int l = 0; l < c.n_layers; l++) c.is_full_attn.push_back((l + 1) % interval == 0);
+    const auto* recurrent = g.find_kv(p + "attention.recurrent_layers");
+    if (interval <= 0 || (recurrent && recurrent->ints.size() != (size_t)blocks))
+        throw std::runtime_error("invalid recurrent layer layout");
+    for (int l = 0; l < c.n_layers; l++)
+        c.is_full_attn.push_back(recurrent ? !recurrent->ints[l] : (l + 1) % interval == 0);
 
     c.compress.assign(c.n_layers, 0);
     if (const GValue* cr = g.find_kv(p + "attention.compress_ratios")) {

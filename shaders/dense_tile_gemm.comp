@@ -28,6 +28,7 @@ void main() {
     [[unroll]] for (uint i = 0; i < fragments; ++i)
         [[unroll]] for (uint j = 0; j < fragments; ++j) acc[i][j] = C(0.0);
     for (uint k = 0; k < tiles; k += 2u) {
+#ifndef DIRECT_TILES
         for (uint at = tid; at < 512u; at += 128u) {
             uint panel = at / 64u, inPanel = at % 64u;
             uint w = min(rowBase / 16u + panel, lastR) * tiles;
@@ -36,16 +37,26 @@ void main() {
             inputs[at] = U4(pc.x).v[(x + k) * 32u + inPanel];
         }
         barrier();
+#endif
         [[unroll]] for (uint kk = 0; kk < 2u; ++kk) {
             A a[4]; B b[4];
             [[unroll]] for (uint i = 0; i < fragments; ++i) {
+#ifdef DIRECT_TILES
+                uint wtile = min(r / 16u + i, lastR) * tiles + k + kk;
+                uint xtile = min(t / 16u + i, lastT) * tiles + k + kk;
+                coopMatLoad(a[i], U4(pc.w).v, wtile * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b[i], U4(pc.x).v, xtile * 32u, 2u, gl_CooperativeMatrixLayoutColumnMajor);
+#else
                 coopMatLoad(a[i], weights, ((sg % 2u * fragments + i) * 2u + kk) * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(b[i], inputs, ((sg / 2u * fragments + i) * 2u + kk) * 32u, 2u, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
             }
             [[unroll]] for (uint i = 0; i < fragments; ++i)
                 [[unroll]] for (uint j = 0; j < fragments; ++j) acc[i][j] = coopMatMulAdd(a[i], b[j], acc[i][j]);
         }
+#ifndef DIRECT_TILES
         barrier();
+#endif
     }
     [[unroll]] for (uint i = 0; i < fragments; ++i) [[unroll]] for (uint j = 0; j < fragments; ++j) {
         uint row = r + 16u * i, token = t + 16u * j;

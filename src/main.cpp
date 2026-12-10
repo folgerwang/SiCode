@@ -5,12 +5,14 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <iostream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,28 @@
 
 namespace {
 
+// Search the most recent tokens for a continuation of the current suffix.
+// The verifier checks these proposals against trunk logits like MTP proposals.
+int suffix_draft(const std::vector<int>& history, int limit, int* out) {
+    constexpr int min_match = 4, max_match = 32, search_window = 4096;
+    const int size = static_cast<int>(history.size());
+    int best = min_match - 1, continuation = -1;
+    for (int end = size - 1; end >= std::max(min_match, size - search_window); --end) {
+        int matched = 0;
+        while (matched < std::min(end, max_match) &&
+               history[end - 1 - matched] == history[size - 1 - matched]) ++matched;
+        if (matched > best) {
+            best = matched;
+            continuation = end;
+            if (best == max_match) break;
+        }
+    }
+    if (continuation < 0) return 0;
+    const int count = std::min(limit, size - continuation);
+    std::copy_n(history.begin() + continuation, count, out);
+    return count;
+}
+
 struct Options {
     std::string model_dir = "models/Qwen3.8-Flash-Next-GGUF/UD-Q4_K_XL";
     std::string backend = "cpu";
@@ -37,7 +61,7 @@ struct Options {
     std::string system;
     std::string tokenize;
     std::string tokenize_file;
-    std::string eval_ids;
+    std::string eval_ids, eval_logits;
     int eval_split = 0;
     int max_ctx = 0;  // 0 = the model's default: 262144 for the GGUF model, 32768 for FP8
     int max_new = 4096;
@@ -87,11 +111,12 @@ void usage() {
         "  --threads N          CPU threads (default: all)\n"
         "  --expert-cache MB    GPU expert cache size (vulkan, default: auto)\n"
         "  --draft N            tokens drafted per pass by the MTP draft head (GGUF model on vulkan, default 3,\n"
-        "                       0 = off); needs mtp-*.gguf next to or one directory above the model\n"
-        "  --mtp FILE           the draft head GGUF, if it is somewhere else\n"
+        "                       0 = off); uses the embedded head or an mtp-*.gguf above the model directory\n"
+        "  --mtp FILE           use this draft head GGUF instead\n"
         "  --pipe               serve chat turns over stdin/stdout, one JSON object per line (see sicode/README.md)\n"
         "  --tokenize TEXT      print token ids and exit\n"
-        "  --eval IDS           comma-separated ids: run and print top-10 logits of last position\n");
+        "  --eval IDS           comma-separated ids or @FILE of ids: print final top-10 logits\n"
+        "  --eval-logits FILE   write float32 logits predicting each of the --eval-split suffix tokens\n");
 }
 
 #ifdef _WIN32
@@ -248,6 +273,7 @@ int main(int argc, char** argv) {
         else if (a == "--pipe") o.pipe = true;
         else if (a == "--tokenize") o.tokenize = next();
         else if (a == "--tokenize-file") o.tokenize_file = next();
+        else if (a == "--eval-logits") o.eval_logits = next();
         else if (a == "--eval") o.eval_ids = next();
         else if (a == "--eval-split") o.eval_split = std::stoi(next());
         else if (a == "-h" || a == "--help") { usage(); return 0; }
@@ -297,15 +323,14 @@ int main(int argc, char** argv) {
             gguf->check_complete();
             qcfg = Q4Config::load(*gguf);
             qw.load(*gguf, qcfg);
-            // MTP draft head for speculative decoding (vulkan): mtp-*.gguf in the model directory's parent (the
-            // Hugging Face layout) or wherever --mtp points
+            // Prefer an explicit draft head, then an embedded block, then the Hugging Face sidecar layout.
             if (o.draft > 0 && o.backend != "cpu") {
                 namespace fs = std::filesystem;
                 std::string mp = o.mtp_path;
                 std::error_code ec;
                 const fs::path up = fs::path(gguf->dir()).parent_path();
                 for (const fs::path& d : {up, up / "MTP"}) {  // Qwen4-35B-A3B's repository keeps it in MTP/
-                    if (!mp.empty()) break;
+                    if (!mp.empty() || qcfg.embedded_mtp) break;
                     for (auto& e : fs::directory_iterator(d, ec)) {
                         const std::string n = e.path().filename().string();
                         if (n.rfind("mtp-", 0) == 0 && e.path().extension() == ".gguf") mp = e.path().string();
@@ -375,18 +400,38 @@ int main(int argc, char** argv) {
 
         std::vector<float> logits(cfg.vocab);
 
+        if (!o.eval_logits.empty() && (o.eval_ids.empty() || o.eval_split < 1))
+            throw std::runtime_error("--eval-logits requires --eval IDS and a positive --eval-split");
         if (!o.eval_ids.empty()) {
-            std::vector<int> ids;
-            for (size_t p = 0; p < o.eval_ids.size();) {
-                size_t q = o.eval_ids.find(',', p);
-                if (q == std::string::npos) q = o.eval_ids.size();
-                ids.push_back(std::stoi(o.eval_ids.substr(p, q - p)));
-                p = q + 1;
+            if (o.eval_ids.front() == '@') {
+                std::ifstream input(o.eval_ids.substr(1));
+                if (!input) throw std::runtime_error("could not open the --eval token file");
+                o.eval_ids.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+                if (o.eval_ids.empty()) throw std::runtime_error("empty --eval token file");
             }
+            std::replace(o.eval_ids.begin(), o.eval_ids.end(), ',', ' ');
+            std::istringstream tokens(o.eval_ids);
+            std::vector<int> ids;
+            for (int id; tokens >> id;) {
+                if (id < 0 || id >= cfg.vocab) throw std::runtime_error("token outside vocabulary in --eval");
+                ids.push_back(id);
+            }
+            if (ids.empty() || !tokens.eof()) throw std::runtime_error("invalid token list in --eval");
             // prefill all but the last `eval_split` tokens, then feed those one at a time (decode path)
+            if (o.eval_split < 0) throw std::runtime_error("--eval-split must be nonnegative");
             const int split = std::min<int>(o.eval_split, (int)ids.size() - 1);
             be->forward(ids.data(), (int)ids.size() - split, logits.data());
-            for (int i = (int)ids.size() - split; i < (int)ids.size(); i++) be->forward(&ids[i], 1, logits.data());
+            std::ofstream dump;
+            if (!o.eval_logits.empty()) {
+                if (!split) throw std::runtime_error("--eval-logits requires at least two input tokens");
+                dump.exceptions(std::ios::failbit | std::ios::badbit);
+                dump.open(o.eval_logits, std::ios::binary);
+            }
+            for (int i = (int)ids.size() - split; i < (int)ids.size(); i++) {
+                if (dump.is_open()) dump.write(reinterpret_cast<const char*>(logits.data()), cfg.vocab * sizeof(float));
+                be->forward(&ids[i], 1, logits.data());
+            }
+            if (dump.is_open()) dump.close();
             std::vector<int> idx(cfg.vocab);
             for (int i = 0; i < cfg.vocab; i++) idx[i] = i;
             std::partial_sort(idx.begin(), idx.begin() + 10, idx.end(), [&](int a, int b) { return logits[a] > logits[b]; });
@@ -453,6 +498,14 @@ int main(int argc, char** argv) {
             Streamer out;
             std::string text;  // generated bytes (excluding the EOS token)
             int n_gen = 0, n_passes = 0, n_drafted = 0;
+            const char* suffix_option = std::getenv("QW_SUFFIX_DRAFT");
+            const bool use_suffix = be->max_draft() > 0 && suffix_option && std::atoi(suffix_option) != 0;
+            std::vector<int> history;
+            if (use_suffix) {
+                history.assign(ids.end() - std::min<size_t>(ids.size(), 4096), ids.end());
+                history.insert(history.end(), gen_prompt.begin(), gen_prompt.end());
+            }
+            int suffix_windows = 0, suffix_accepted = 0;
             bool ended = false, interrupted = false;
             std::string spend;  // streamed bytes waiting for the rest of a UTF-8 sequence
             std::vector<float> all_logits;
@@ -460,6 +513,7 @@ int main(int argc, char** argv) {
             auto tg = std::chrono::steady_clock::now();
             // prints one generated token
             auto emit = [&](int id) {
+                if (use_suffix) history.push_back(id);
                 const std::string piece = tok.decode(id);
                 text += piece;
                 if (quiet) {
@@ -507,6 +561,8 @@ int main(int argc, char** argv) {
             // when it equals the token sampled from the model's logits at its position, so the output is
             // distributed as without drafting.
             std::vector<int> seq(be->max_draft() + 1);
+            std::vector<int> winners(seq.size());
+            const bool greedy = o.greedy || o.temperature <= 0;
             int next = sampler.sample(logits.data(), cfg.vocab);
             while (n_gen < o.max_new) {
                 if (is_eos(next)) { ended = next == im_end; break; }
@@ -517,28 +573,40 @@ int main(int argc, char** argv) {
                 seq[0] = next;
                 const int room = std::min(o.max_new - n_gen, be->max_ctx() - be->pos() - 3);
                 auto td0 = std::chrono::steady_clock::now();
-                const int nd = be->max_draft() > 0 && room > 0 ? be->draft(next, std::min(be->max_draft(), room), seq.data() + 1) : 0;
+                const int limit = std::min(be->max_draft(), room);
+                const int from_suffix = use_suffix && limit > 0 ? suffix_draft(history, limit, seq.data() + 1) : 0;
+                const int nd = from_suffix ? from_suffix : limit > 0 ? be->draft(next, limit, seq.data() + 1) : 0;
                 auto td1 = std::chrono::steady_clock::now();
                 t_draft += std::chrono::duration<double>(td1 - td0).count();
                 if (nd == 0) {
-                    be->forward(&next, 1, logits.data());
-                    next = sampler.sample(logits.data(), cfg.vocab);
+                    if (!(greedy && be->try_forward_greedy(next, next))) {
+                        be->forward(&next, 1, logits.data());
+                        next = sampler.sample(logits.data(), cfg.vocab);
+                    }
                     continue;
                 }
                 n_passes++;
-                all_logits.resize((size_t)(nd + 1) * cfg.vocab);
-                be->forward_all(seq.data(), nd + 1, all_logits.data());
+                const bool reduced = greedy &&
+                    be->try_verify_greedy(seq.data(), nd + 1, winners.data());
+                if (!reduced) {
+                    all_logits.resize((size_t)(nd + 1) * cfg.vocab);
+                    be->forward_all(seq.data(), nd + 1, all_logits.data());
+                }
                 auto td2 = std::chrono::steady_clock::now();
                 t_verify += std::chrono::duration<double>(td2 - td1).count();
                 int keep = 1;
                 for (;; keep++) {
-                    next = sampler.sample(&all_logits[(size_t)(keep - 1) * cfg.vocab], cfg.vocab);
+                    next = reduced ? winners[keep - 1] : sampler.sample(&all_logits[(size_t)(keep - 1) * cfg.vocab], cfg.vocab);
                     if (keep > nd || next != seq[keep] || is_eos(next)) break;
                     emit(next);
                     n_gen++;
                     n_drafted++;
                 }
                 be->accept(keep);
+                if (from_suffix) {
+                    ++suffix_windows;
+                    suffix_accepted += keep - 1;
+                }
                 t_accept += std::chrono::duration<double>(std::chrono::steady_clock::now() - td2).count();
             }
             if (hiding) std::printf("\n[reasoning did not finish within %d tokens; raise -n]", o.max_new);
@@ -563,6 +631,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "\n[prefill %zu tok %.1f tok/s | gen %d tok %.2f tok/s | ctx %d", n_prefill,
                          n_prefill / prefill_s, n_gen, n_gen / std::max(gen_s, 1e-9), be->pos());
             if (n_passes) std::fprintf(stderr, " | %d of %d tokens from accepted drafts, %d draft passes", n_drafted, n_gen, n_passes);
+            if (suffix_windows) std::fprintf(stderr, " | %d suffix tokens accepted in %d windows", suffix_accepted, suffix_windows);
             if (n_passes && std::getenv("QW_PROFILE")) std::fprintf(stderr, " (draft %.2fs, verify %.2fs, accept %.2fs)", t_draft, t_verify, t_accept);
             std::fprintf(stderr, "]\n");
             return {text, n_gen, n_prefill, ended, prefill_s, gen_s, interrupted};

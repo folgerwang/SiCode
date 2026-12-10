@@ -31,6 +31,9 @@ public:
     // Like forward(), for up to max_draft() + 1 tokens, returning the logits of every position (n * vocab).
     // Must be followed by accept().
     virtual void forward_all(const int* tokens, int n, float* logits) { (void)tokens; (void)n; (void)logits; }
+    // Optional greedy verification. False leaves backend state untouched.
+    virtual bool try_forward_greedy(int, int&) { return false; }
+    virtual bool try_verify_greedy(const int*, int, int*) { return false; }
     // Keeps the first `keep` (>= 1) tokens of the last forward_all() and drops the rest.
     virtual void accept(int keep) { (void)keep; }
 

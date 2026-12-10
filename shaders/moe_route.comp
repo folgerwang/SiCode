@@ -9,6 +9,10 @@ layout(local_size_x = 256) in;
 layout(push_constant) uniform PC {
     uint64_t logits, sel, selw;
     uint n_experts, top_k;
+#ifdef HANDOFF
+    uint64_t x, host_x;
+    uint hidden;
+#endif
 } pc;
 
 shared float s_val[8];
@@ -35,6 +39,12 @@ float block_sum(float v) {
 
 void main() {
     const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, E = pc.n_experts;
+#ifdef HANDOFF
+    for (uint i = tid; i < pc.hidden; i += 256u) {
+        uint j = t * pc.hidden + i;
+        F32(pc.host_x).v[j] = F32(pc.x).v[j];
+    }
+#endif
     F32 lg = F32(pc.logits + uint64_t(t) * E * 4u);
     float p[PER];
     float mx = -1e30;

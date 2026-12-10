@@ -11,7 +11,10 @@ root = Path(__file__).resolve().parents[1]
 exe = root / ("build/Release/qwen.exe" if os.name == "nt" else "build/qwen")
 backend = sys.argv[1] if len(sys.argv) > 1 else "vulkan"
 if backend not in ("cuda", "vulkan"):
-    raise SystemExit("usage: check_sparse_prompt.py [cuda|vulkan]")
+    if Path(backend).is_file():
+        # The paged-KV suite also accepts a specific build of the Vulkan executable.
+        raise SystemExit(subprocess.call([sys.executable, root / "tests/check_paged_kv.py", backend]))
+    raise SystemExit("usage: check_sparse_prompt.py [cuda|vulkan|path-to-qwen]")
 with tempfile.TemporaryDirectory(dir=root / "build") as directory:
     model = Path(directory) / "sparse.gguf"
     subprocess.run([sys.executable, root / "tests/make_tiny_gguf.py", model, "--sparse-prompt"], check=True)
@@ -23,6 +26,8 @@ with tempfile.TemporaryDirectory(dir=root / "build") as directory:
             env = dict(os.environ, QW_SPARSE_PROMPT=sparse, QW_STREAM_CHUNK=str(chunk),
                        QW_STREAM_MIN="1024", QW_TAIL_SKIP="0", QW_GPU_PROFILE="1")
             if sparse == "0":
+                if backend == "vulkan" and env.get("QW_ATTN_I8") == "1":
+                    env["QW_KV_PAGED"] = "0"  # compare the contiguous INT8 kernel against its FP16 reference
                 env["QW_ATTN_I8"] = "0"
             elif backend == "vulkan" and env.get("QW_ATTN_I8") == "1":
                 env["QW_KV_START"] = "63"

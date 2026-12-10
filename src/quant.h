@@ -46,6 +46,7 @@ struct Job {
     float* y = nullptr;
     int n = 1;
     const float* xsum = nullptr;  // filled by run_jobs
+    const GMat* up = nullptr;     // same shape and codec as m: write silu(X m^T) * (X up^T)
 };
 void run_jobs(ThreadPool& pool, const std::vector<Job>& jobs);
 
