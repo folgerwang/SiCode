@@ -146,6 +146,8 @@ if(QW_VULKAN)
         "q4_gemm_coop_expert_q5k|q4_gemm_coop.comp|-DC_Q5K -DEXPERT"
         "q4_gemm_coop_expert_q6k|q4_gemm_coop.comp|-DC_Q6K -DEXPERT"
         "q4_gemm_coop_q6k|q4_gemm_coop.comp|-DC_Q6K"
+        "q4_hc_combine_norm|q4_hc.comp|-DHC_COMBINE_NORM"
+        "q4_hc_broadcast|q4_hc.comp|-DHC_BROADCAST"
         "q4_hc_norm|q4_hc.comp|-DHC_NORM"
         "q4_hc_mix|q4_hc.comp|-DHC_MIX"
         "q4_hc_combine|q4_hc.comp|-DHC_COMBINE"

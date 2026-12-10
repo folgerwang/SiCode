@@ -1,5 +1,7 @@
 // Hyper-connection steps over the residual streams x[n][hc][dim] (one pipeline per step):
 //   HC_NORM     out[t][s] = rmsnorm(x[t][s]) * w[s]               workgroup = (token, stream)
+//   HC_BROADCAST copies each token embedding to its initial residual streams.
+//   HC_COMBINE_NORM updates a residual stream in registers before normalizing it.
 //   HC_MIX      out[t]    = mean_s xnorm[t][s] * sigmoid(gate[t][s])   thread = (dim, token)
 //   HC_COMBINE  x[t][s]  += 2 * sigmoid(inj[t][s] / hc) * blk[t]       thread = (dim, token)
 //   HC_CAT      out[t][s] = (e[t] | h[t][s]), rows of 2 * dim          thread = (2 * dim, token * hc + stream)
@@ -12,14 +14,16 @@
 #include "common.glsl"
 
 layout(local_size_x = 256) in;
-#ifdef HC_STEP
+#if defined(HC_STEP) || defined(HC_COMBINE_NORM)
 layout(push_constant) uniform PC {
     uint64_t a, b, c;  // x, w, out
     uint64_t winj, inj_out, inj_in, blk;  // 0 = no injection logits / no combine first
     uint dim, hc;
     float eps;
 } pc;
+#ifdef HC_STEP
 shared float red8[8], redj[4][8];
+#endif
 #else
 layout(push_constant) uniform PC {
     uint64_t a, b, c;  // NORM: x, w, out | MIX: xnorm, gate, out | COMBINE: x, inj, blk | CAT: e, h, out
@@ -28,7 +32,7 @@ layout(push_constant) uniform PC {
 } pc;
 #endif
 
-#ifdef HC_NORM
+#if defined(HC_NORM) || defined(HC_COMBINE_NORM)
 shared float red[8];
 #endif
 
@@ -102,16 +106,25 @@ void main() {
             F32(pc.inj_out).v[(t * pc.hc + s) * pc.hc + tid] = tj;
         }
     }
-#elif defined(HC_NORM)
+#elif defined(HC_NORM) || defined(HC_COMBINE_NORM)
     const uint t = gl_WorkGroupID.x, s = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
     F32 x = F32(pc.a + uint64_t(t * pc.hc + s) * pc.dim * 4u);
     F32 o = F32(pc.c + uint64_t(t * pc.hc + s) * pc.dim * 4u), w = F32(pc.b + uint64_t(s) * pc.dim * 4u);
+#ifdef HC_COMBINE_NORM
+    const float coef = 2.0 * sigmoid(F32(pc.inj_in).v[t * pc.hc + s] / float(pc.hc));
+#endif
     // all reads first: a thread stalls on every read whose value the next instruction needs
     float xv[16], wv[16];
     [[unroll]] for (uint k = 0; k < 16u; k++) {
         const uint i = tid + 256u * k;
         xv[k] = i < pc.dim ? x.v[i] : 0.0;
         wv[k] = i < pc.dim ? w.v[i] : 0.0;
+#ifdef HC_COMBINE_NORM
+        if (i < pc.dim) {
+            xv[k] += coef * F32(pc.blk).v[t * pc.dim + i];
+            x.v[i] = xv[k];
+        }
+#endif
     }
     float ss = 0.0;
     [[unroll]] for (uint k = 0; k < 16u; k++) ss += xv[k] * xv[k];
@@ -134,6 +147,13 @@ void main() {
     float acc = 0.0;
     for (uint s = 0; s < pc.hc; s++) acc += xs.v[s * pc.dim + d] * sigmoid(g.v[s * pc.dim + d]);
     F32(pc.c).v[t * pc.dim + d] = acc / float(pc.hc);
+#elif defined(HC_BROADCAST)
+    const uint d = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    const uint width = pc.dim / 4u;
+    if (d >= width) return;
+    vec4 embedding = F4(pc.a).v[t * width + d];
+    for (uint s = 0; s < pc.hc; s++)
+        F4(pc.c).v[(t * pc.hc + s) * width + d] = embedding;
 #elif defined(HC_CAT)
     const uint d = gl_GlobalInvocationID.x, r = gl_WorkGroupID.y;
     if (d >= 2u * pc.dim) return;

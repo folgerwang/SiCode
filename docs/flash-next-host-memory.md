@@ -1,10 +1,43 @@
 # Host RAM in Flash-Next performance comparisons
 
-The local Vulkan and CUDA backends can stream uncached experts straight from a second, GPU-readable
-copy of the weights in host RAM. Without that copy they repack the mapped model weights into staging
-buffers as each layer runs. For a 74.6 GiB expert arena, the automatic admission check requires about
-157 GiB of **available** host RAM when it runs (twice the arena size plus 8 GiB). Installed RAM,
-available host RAM and the GPU expert-cache budget describe different resources.
+Vulkan and CUDA can stream quantized expert weights from a GPU-readable host arena. Vulkan defaults to
+sharing compatible GGUF expert layouts between the GPU and CPU. Its RAM check budgets the arena,
+the native rows still needed for other formats, the largest source layer and 8 GiB of headroom.
+The December 9 measurements below used the earlier duplicate-arena configuration. All RAM figures
+are process working sets or OS-reported available memory as labeled.
+
+## RTX 5090 comparison, December 10, 2026
+
+Qwen3.8-Flash-Next UD-Q4_K_XL ran on one RTX 5090 with 32 GB of VRAM, 253.7 GiB of OS-visible RAM
+and about 212 GiB available before each process. Each entry is the median of two fresh processes.
+Both engines used the same formatted prompt IDs, greedy generation, INT8 KV, quantized expert
+matrix multiplication, an 8,192-token prompt chunk cap and full routing. Vulkan used a 19.0 GiB
+expert cache and its default shared arena. Strata 0.1.59 used an 18.91 GiB expert cache and kept
+the PLE table in RAM. The file-cache state was uncontrolled.
+
+| Prompt | Engine | Prompt tok/s | Visible decode tok/s | Prompt + decode, s | Peak process RSS, GiB |
+|---|---|---:|---:|---:|---:|
+| Lookup, 9,282 tokens | Vulkan at `6cd098b` | 3,223 | 66.7 | 3.120 | 91.1 |
+| | Updated Vulkan | 3,669 | 65.2 | 2.775 | 90.8 |
+| | Strata | 3,888 | 54.3 | 2.683 | 105.3 |
+| Review, 20,865 tokens | Vulkan at `6cd098b` | 4,220 | 63.2 | 6.210 | 92.0 |
+| | Updated Vulkan | 4,511 | 64.8 | 5.860 | 91.8 |
+| | Strata | 4,826 | 58.8 | 5.683 | 105.4 |
+
+Both engines generated the same 16-token lookup answer and 80-token review answer in every run.
+Visible decode excludes the final stop token. Prompt plus decode uses engine timing after startup.
+Vulkan's lookup transferred 106.7 GiB of expert weights, down from 119.4 GiB. Review still transferred
+179.1 GiB and spent 0.06–0.10 s waiting for those transfers. The per-run data include the prompt ID hashes,
+timings, free RAM and working sets. [Benchmark samples](benchmarks/flash-next-vulkan-strata-2026-12-10.csv)
+
+A separate teacher-forced comparison against `6cd098b` checked the full vocabulary at 32 positions
+per workload with drafting disabled. The highest-scoring token agreed at all 64 positions. Mean
+KL divergence from the original Vulkan distribution was 0.0000233 nats on lookup and 0.0000002 nats
+on review. The small-model MMQ, sparse attention and paged INT8/INT4 regression checks also passed.
+
+During tuning, raising the cap to 12,288 on the original build yielded 3,398 tok/s for lookup and
+3,930 tok/s for review in one run each. The shorter lookup fit in a single streamed pass. Review
+copied fewer weights but ran slower. The updated comparison keeps the original cap for both inputs.
 
 ## RTX 5090 comparison, December 9, 2026
 

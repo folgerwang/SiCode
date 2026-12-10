@@ -7,6 +7,7 @@ layout(local_size_x = 128) in;
 layout(push_constant) uniform PC {
     uint64_t w, x, y;
     uint rows, cols, n;
+    float siluScale;
 } pc;
 #define A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -61,6 +62,9 @@ void main() {
     [[unroll]] for (uint i = 0; i < fragments; ++i) [[unroll]] for (uint j = 0; j < fragments; ++j) {
         uint row = r + 16u * i, token = t + 16u * j;
         if (row >= pc.rows || token >= pc.n) continue;
+        if (pc.siluScale != 0.0)
+            for (int el = 0; el < acc[i][j].length(); el++)
+                acc[i][j][el] = silu(acc[i][j][el] * pc.siluScale);
         uint dst = token * pc.rows + row;
         if (token + 16u <= pc.n) {
             coopMatStore(acc[i][j], F32(pc.y).v, dst, pc.rows, gl_CooperativeMatrixLayoutColumnMajor);

@@ -204,7 +204,8 @@ memory. The startup log reports availability. Quantizing the cache can change th
 With `QW_MMQ=1`, setting `QW_MMQ_PACK=1` quantizes each input block once and scatters it into the
 selected experts' rows. The fused gate/up shader writes quantized SwiGLU output directly for the down
 projection. This path uses existing scratch storage when all routed rows are on the GPU.
-Both options default to off. `QW_GPU_PROFILE=1` reports `attention_coop_selected_i8`, `mmq_pack_routes`
+On an RTX 5090, route packing defaults to on when MMQ is enabled. Set `QW_MMQ_PACK=0` to disable it.
+On other GPUs, route packing is opt-in. `QW_GPU_PROFILE=1` reports `attention_coop_selected_i8`, `mmq_pack_routes`
 and the `_swiglu_packed` products when those paths run.
 
 `--backend cuda` selects the CUDA backend (build with `-DQW_CUDA=ON`); it does the same work as the Vulkan one and is

@@ -194,6 +194,12 @@ public:
             if (!std::getenv("QW_GPU_SELECT")) gpu_select_ = true;
             if (!std::getenv("QW_DRAFT_VOCAB")) draft_vocab_ = 65536;
         }
+        if (std::strcmp(gpu_.device_name(), "NVIDIA GeForce RTX 5090") == 0) {
+            direct_dense_ = true;
+            tune_5090_prompt_ = true;
+            pack_routes_ = true;
+        }
+        if (const char* ev = std::getenv("QW_MMQ_PACK")) pack_routes_ = std::atoi(ev) != 0;
         // tokens the MTP head drafts per pass; with them a pass is draft_ + 1 tokens, one matvec chunk at most
         use_dp4a_ = gpu_.dp4a() && std::getenv("QW_DP4A") != nullptr;
         mtp_steps_ = w.has_mtp ? std::clamp(opt.draft, 0, NT - 1) : 0;
@@ -275,7 +281,9 @@ public:
         if (streamed_)
             std::fprintf(stderr, "[vulkan] prompt reading: %llu lookups on experts streamed to the GPU (%.1f GB sent); "
                                  "%.2fs waiting for them, %.2fs giving the VRAM back to the cache\n",
-                         (unsigned long long)streamed_, stream_bytes_ / 1073741824.0, t_swait_, t_sback_);
+                         (unsigned long long)streamed_, (stream_bytes_ + stream_demand_bytes_) / 1073741824.0, t_swait_, t_sback_);
+        if (stream_demand_bytes_)
+            std::fprintf(stderr, "[vulkan] streamed expert bytes copied after routing: %llu\n", (unsigned long long)stream_demand_bytes_);
         if (paged_kv_) {
             const uint64_t tot = kv_page_hits_ + kv_page_misses_;
             std::fprintf(stderr, "[vulkan] paged KV: %llu hits, %llu misses (%.1f%% hit), %llu evicts, %llu writebacks, %llu host fallbacks\n",
@@ -406,10 +414,13 @@ public:
                 // Untiled experts use one Y workgroup per NT rows, rounded up per expert.
                 if (c_.moe_inter % 64 && c_.top_k > 0)
                     m = std::min(m, (65535 - c_.n_experts) * NT / c_.top_k);
+                // Borrow only enough cache for the balanced pass we will actually dispatch.
+                m = stream_batch(rem, m);
                 int cap = (m + NSMALL - 1) / NSMALL * NSMALL;
                 while (cap >= NSMALL && !stream_prepare(cap)) cap -= NSMALL;
                 stream = cap >= NSMALL;
-                m = stream ? stream_batch(rem, std::min(m, cap)) : std::min(NSMALL, rem);
+                if (!stream) m = std::min(NSMALL, rem);
+                else if (cap < m) m = stream_batch(rem, cap);
             }
             if (stream && std::getenv("QW_PROFILE"))
                 std::fprintf(stderr, "[vulkan] streamed prompt chunk: %d tokens at position %d\n", m, p0);
@@ -551,7 +562,7 @@ private:
     Uploader fill_up_;                        // cache fills: repacked in parallel, uploaded without waiting
     ThreadPool cpu_;
     Ptr mmq_codes_, mmq_meta_;
-    const bool pack_routes_ = std::getenv("QW_MMQ_PACK") && std::atoi(std::getenv("QW_MMQ_PACK")) != 0;
+    bool pack_routes_ = false;
     bool sparse_prompt_ = !std::getenv("QW_SPARSE_PROMPT") || std::atoi(std::getenv("QW_SPARSE_PROMPT")) != 0;
     bool project_qsa_ = std::getenv("QW_PROJECT_QSA") && std::atoi(std::getenv("QW_PROJECT_QSA")) != 0;
     QsaIndexer qsa_;
@@ -613,7 +624,7 @@ private:
     Buf* rec_saved_ = nullptr;
     Buf* ple_saved_ = nullptr;
     // host-visible
-    Buf* hx_ = nullptr;     // residual streams of the current chunk (hc copies of the token embedding)
+    Buf* hx_ = nullptr;     // token embeddings (short decode batches include all residual streams)
     Buf* hemb_ = nullptr;   // PLE n-gram embeddings of the current chunk
     Buf* hsel_ = nullptr;   // selected expert ids of the current layer, [host_cap_ * top_k]
     Buf* hlog_ = nullptr;   // final logits
@@ -673,15 +684,16 @@ private:
     bool borrowing_ = false, stream_on_ = false;
     std::vector<std::pair<int, size_t>> borrowed_;  // (class, slots) of the cache buffers released for the above
     std::vector<std::vector<int>> stream_list_;  // per layer: the experts streamed, in region order
-    std::vector<int> stream_idx_;                // key -> index in its layer's region, -1 when cached
+    std::vector<int> stream_idx_;                // key -> prefetched slot, -1 when cached or left for demand copying
     std::thread stream_thread_;
     std::atomic<size_t> stream_next_{0};
     std::mutex stream_mu_;
     std::condition_variable stream_cv_;
     int stream_synced_ = -1, stream_landed_ = -1;  // last layer whose routing has synced / whose experts are on the card
-    uint64_t streamed_ = 0, stream_bytes_ = 0;
+    uint64_t streamed_ = 0, stream_bytes_ = 0, stream_demand_bytes_ = 0;
     double t_swait_ = 0, t_sback_ = 0;
     bool direct_dense_ = false;
+    bool tune_5090_prompt_ = false;
     std::vector<float> qsa_x_;                // sparse attention: the layer input and the block mask, built in
     std::vector<uint32_t> qsa_mask_;          // ordinary memory
     double t_emb_ = 0,t_qwait_ = 0, t_qsel_ = 0, t_qupd_ = 0;  // embeddings; sparse attention: GPU wait, selection, key update  // parts of the CPU time, and the rest of a pass
@@ -977,7 +989,7 @@ private:
         const size_t layers = std::count_if(qsa_slot_.begin(), qsa_slot_.end(), [](int slot) { return slot >= 0; });
         struct Request { Buf*& slot; VkDeviceSize size; Mem kind; Buf* next = nullptr; };
         Request requests[] = {
-            {hx_, n * c_.hc_dim() * 4, Mem::HostUpload}, {hemb_, n * h * 4, Mem::HostUpload},
+            {hx_, std::max(n * h, std::min<VkDeviceSize>(n, NT) * c_.hc_dim()) * 4, Mem::HostUpload}, {hemb_, n * h * 4, Mem::HostUpload},
             {hsel_, ne * 4, Mem::HostRead}, {hxn_, n * h * 4, Mem::HostRead},
             {htab_, comb + ne * 4, Mem::HostUpload},
             {hqsa_, std::max<VkDeviceSize>(layers * n * h * 4, 256), Mem::HostRead},
@@ -1217,13 +1229,13 @@ private:
 
     // Starts the stream for one pass. The cache does not change during a pass, so what has to be streamed for
     // each layer is known now.
-    void stream_begin() {
+    void stream_begin(bool predict) {
         const int E = c_.n_experts, NL = c_.n_layers;
         stream_list_.assign(NL, {});
         stream_idx_.assign(L_.size() * E, -1);
         for (int l = 0; l < NL; l++)
             for (int e = 0; e < E; e++)
-                if (where_[l * E + e].first < 0) {
+                if (where_[l * E + e].first < 0 && (!predict || recent_[l * E + e] >= 2)) {
                     stream_idx_[l * E + e] = (int)stream_list_[l].size();
                     stream_list_[l].push_back(e);
                 }
@@ -1339,7 +1351,10 @@ private:
             if (empty.empty()) continue;
             for (int key = 0; key < (int)n_keys(); key++)
                 if (L_[key / c_.n_experts].cls == (int)k && where_[key].first < 0) cand.push_back(key);
-            const size_t nf = std::min(empty.size(), cand.size());
+            // Prime the hottest half on the 5090. Decode can promote the experts it actually
+            // selects into the other slots directly from the shared host arena.
+            const size_t eager = tune_5090_prompt_ && xscratch_ && xdirect_frac_ > 0 ? (empty.size() + 1) / 2 : empty.size();
+            const size_t nf = std::min(eager, cand.size());
             std::partial_sort(cand.begin(), cand.begin() + nf, cand.end(), [&](int a, int b) {
                 if (heat(a) != heat(b)) return heat(a) > heat(b);
                 return usage_[a] != usage_[b] ? usage_[a] > usage_[b] : a < b;
@@ -1970,11 +1985,17 @@ private:
             return;
         }
         if (combine && inj_parts_) throw std::runtime_error("hyper-connection mixers of one block differ in format");
-        if (combine) hc_combine(x, n);
-        PcHc pn{x, h.norm.addr(), xnorm_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
-        gpu_.dispatch("q4_hc_norm", pn, n, c_.hc);
+        if (combine && n >= GEMM_MIN && H <= 4096) {
+            PcHcStep pc{x, h.norm.addr(), xnorm_.addr(), 0, 0, inj_in.addr(), mix_.addr(),
+                        (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
+            gpu_.dispatch("q4_hc_combine_norm", pc, n, c_.hc);
+        } else {
+            if (combine) hc_combine(x, n);
+            PcHc pn{x, h.norm.addr(), xnorm_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
+            gpu_.dispatch("q4_hc_norm", pn, n, c_.hc);
+        }
         gpu_.barrier();
-        mat(h.down, xnorm_.addr(), lo_.addr(), n, HC, 1, 1.0f / c_.hc, "hc_down");
+        prompt_projection(h.down, xnorm_.addr(), lo_.addr(), n, "hc_down", 0, 1.0f / c_.hc);
         if (h.has_inject) {
             mat(h.inject, xnorm_.addr(), inj_out.addr(), n, HC, 0, 0, "hc_inject");
             inj_cur_ = inj_out;
@@ -1982,7 +2003,7 @@ private:
         }
         gpu_.barrier();
         qx_valid_ = false;
-        mat(h.up, lo_.addr(), gate_.addr(), n, c_.hc_rank, 0, 0, "hc_up");
+        prompt_projection(h.up, lo_.addr(), gate_.addr(), n, "hc_up");
         gpu_.barrier();
         PcHc pm{xnorm_.addr(), gate_.addr(), xn_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
         gpu_.dispatch("q4_hc_mix", pm, groups(H, 256), n);
@@ -2016,14 +2037,15 @@ private:
         gpu_.barrier();
     }
 
-    bool deltanet_mat(const GM& m, uint64_t x, uint64_t y, int n, const char* label, bool packed = false) {
-        // The routed expert intermediates are idle throughout the DeltaNet sublayer.
+    bool prompt_mat(const GM& m, uint64_t x, uint64_t y, int n, const char* label, bool packed = false,
+                    VkDeviceSize input_offset = 0, float silu_scale = 0) {
+        // Reuse the expert buffers. Attention can reserve a prefix for live block IDs.
         const uint64_t wbytes = (uint64_t)m.rows * m.cols * 2;
         const uint64_t xbytes = (uint64_t)((n + 15) / 16 * 16) * m.cols * 2;
         if (m.q6k || !gpu_.coop() || n < 512 || m.rows % 16 || m.cols % 32 ||
             wbytes > (uint64_t)acts_cap_ * c_.top_k * c_.hidden * 4 ||
-            xbytes > (uint64_t)acts_cap_ * c_.top_k * c_.moe_inter * 4) {
-            mat(m, x, y, n, m.cols, 0, 0, label);
+            xbytes + input_offset > (uint64_t)acts_cap_ * c_.top_k * c_.moe_inter * 4) {
+            mat(m, x, y, n, m.cols, silu_scale != 0, silu_scale, label);
             return false;
         }
         if (y == qx_x_) qx_valid_ = false;
@@ -2034,28 +2056,35 @@ private:
                       Pack{m.w.addr(), m.q8 ? m.s.addr() : 0, ey_.addr(), rows, cols, cols}, groups(cols, 64), groups(rows, 16));
         // QKV, Z, alpha and beta read the same normalized hidden state.
         if (!packed)
-            gpu_.dispatch("dense_tile_pack_f32", Pack{x, 0, act_.addr(), tokens, cols, cols}, groups(cols, 64), groups(tokens, 16));
+            gpu_.dispatch("dense_tile_pack_f32", Pack{x, 0, act_.addr() + input_offset, tokens, cols, cols}, groups(cols, 64), groups(tokens, 16));
         gpu_.barrier();
-        struct Product { uint64_t w, x, y; uint32_t rows, cols, n; };
-        gpu_.dispatch(direct_dense_ && n >= 2048 ? "dense_coop_direct_gemm" : "dense_coop_tile_gemm", Product{ey_.addr(), act_.addr(), y, rows, cols, tokens},
+        struct Product { uint64_t w, x, y; uint32_t rows, cols, n; float silu_scale; };
+        gpu_.dispatch(direct_dense_ && n >= 2048 ? "dense_coop_direct_gemm" : "dense_coop_tile_gemm",
+                      Product{ey_.addr(), act_.addr() + input_offset, y, rows, cols, tokens, silu_scale},
                       groups(rows, 128), groups(tokens, 128), 1, label);
         return true;
+    }
+
+    void prompt_projection(const GM& m, uint64_t x, uint64_t y, int n, const char* label,
+                           VkDeviceSize input_offset = 0, float silu_scale = 0) {
+        if (tune_5090_prompt_) prompt_mat(m, x, y, n, label, false, input_offset, silu_scale);
+        else mat(m, x, y, n, m.cols, silu_scale != 0, silu_scale, label);
     }
 
     // snap also stores intermediate states for speculative verification.
     void deltanet(int l, int n, bool snap) {
         const GLayer& g = L_[l];
         const int s = slot_[l], H = c_.hidden;
-        bool packed = deltanet_mat(g.qkv, xn_.addr(), qkv_.addr(), n, "dn_qkv");
-        packed = deltanet_mat(g.z, xn_.addr(), z_.addr(), n, "dn_z", packed);
+        bool packed = prompt_mat(g.qkv, xn_.addr(), qkv_.addr(), n, "dn_qkv");
+        packed = prompt_mat(g.z, xn_.addr(), z_.addr(), n, "dn_z", packed);
         if (n <= NT && !g.alpha.q8 && !g.beta.q8 && H >= 2048 && g.alpha.rows <= WIDE_ROWS &&
             g.alpha.rows == g.beta.rows && g.alpha.cols == H && g.beta.cols == H) {
             PcMat pair{g.alpha.w.addr(), 0, g.beta.w.addr(), b_.addr(), xn_.addr(), a_.addr(),
                        (uint32_t)g.alpha.rows, (uint32_t)H, (uint32_t)n, (uint32_t)H, (uint32_t)g.alpha.rows, 0, 0};
             gpu_.dispatch("q4_matmul_alpha_beta", pair, g.alpha.rows, 1, 2);
         } else {
-            packed = deltanet_mat(g.alpha, xn_.addr(), a_.addr(), n, "dn_alpha", packed);
-            deltanet_mat(g.beta, xn_.addr(), b_.addr(), n, "dn_beta", packed);
+            packed = prompt_mat(g.alpha, xn_.addr(), a_.addr(), n, "dn_alpha", packed);
+            prompt_mat(g.beta, xn_.addr(), b_.addr(), n, "dn_beta", packed);
         }
         gpu_.barrier();
         const VkDeviceSize cs = (VkDeviceSize)(c_.conv_kernel - 1) * c_.conv_dim() * 4;
@@ -2087,13 +2116,13 @@ private:
         gpu_.dispatch("gated_norm_sigmoid", pcg, n, c_.lin_v_heads);
         gpu_.barrier();
         qx_valid_ = false;
-        deltanet_mat(g.out, core_.addr(), mix_.addr(), n, "dn_out");
+        prompt_mat(g.out, core_.addr(), mix_.addr(), n, "dn_out");
         gpu_.barrier();
     }
 
-    void attention_qkv(const GLayer& g, int s, int n, int pos, VkDeviceSize kv, bool kv_only) {
+    void attention_qkv(const GLayer& g, int s, int n, int pos, VkDeviceSize kv, bool kv_only, VkDeviceSize id_bytes = 0) {
         const int H = c_.hidden;
-        if (!kv_only) mat(g.q, xn_.addr(), qg_.addr(), n, H, 0, 0, "attn_q");
+        if (!kv_only) prompt_projection(g.q, xn_.addr(), qg_.addr(), n, "attn_q", id_bytes);
         mat(g.k, xn_.addr(), kb_.addr(), n, H, 0, 0, "attn_k");
         mat(g.v, xn_.addr(), vb_.addr(), n, H, 0, 0, "attn_v");
         gpu_.barrier();
@@ -2274,7 +2303,10 @@ private:
                 kv_flush_table(s, (pos + n + L.blk_size - 1) / L.blk_size);
             }
         }
-        if (!qkv_started) attention_qkv(g, s, n, pos, kv, kv_only);
+        if (!qkv_started) {
+            const VkDeviceSize id_bytes = selected_ids ? align256((VkDeviceSize)n * qsa_.top_blocks(l) * sizeof(uint32_t)) : 0;
+            attention_qkv(g, s, n, pos, kv, kv_only, id_bytes);
+        }
         if (kv_only) return;
         uint64_t keys = kcache_->addr + kv, values = vcache_->addr + kv;
         const bool read_pages = paged_kv_ && !expand;
@@ -2315,7 +2347,7 @@ private:
         } else attention_result(s, n, pos, keys, values, masked ? w_.layers[l].compress : 0, read_pages);
         gpu_.barrier();
         qx_valid_ = false;
-        mat(g.o, att_.addr(), mix_.addr(), n, AD, 0, 0, "attn_o");
+        prompt_projection(g.o, att_.addr(), mix_.addr(), n, "attn_o");
         gpu_.barrier();
     }
 
@@ -2401,7 +2433,7 @@ private:
             const uint32_t tiles = groups(blocks, 8), width = std::min(65535u, tiles);
             struct Quant { uint64_t x, codes, meta; uint32_t blocks, cols, top, pad; uint64_t routes; };
             gpu_.dispatch(packed ? "mmq_pack_routes" : "mmq_quant",
-                          Quant{p.x, codes, meta, blocks, p.cols, (uint32_t)c_.top_k, 0, htab_->addr + htab_comb_},
+                          Quant{p.x, codes, meta, blocks, p.cols, (uint32_t)c_.top_k, 0, comb_.addr()},
                           width, groups(tiles, width));
             gpu_.barrier();
         }
@@ -2494,6 +2526,7 @@ private:
         if (skip) xskip_.assign(E, 0);
         xskip_idx_.clear();
         xcopies_.clear();
+        size_t stream_tail = st ? stream_list_[l].size() : 0;
         xmiss_.clear();
         for (int e = 0; e < E; e++) {
             if (per_[e].empty()) continue;
@@ -2582,7 +2615,13 @@ private:
                     continue;
                 }
                 streamed_ += per_[e].size();
-                base = sbase + (uint64_t)stream_idx_[key] * g.slot_size;
+                int index = stream_idx_[key];
+                if (index < 0) {
+                    index = (int)stream_tail++;
+                    xcopies_.push_back({stream_[l & 1], (VkDeviceSize)index * g.slot_size, e});
+                    stream_demand_bytes_ += g.slot_size;
+                }
+                base = sbase + (VkDeviceSize)index * g.slot_size;
             } else {
                 slots_[where_[key].first][where_[key].second].tick = tick_;
                 if (filling_ && fresh_[key]) {  // still on its way to the card: the CPU computes it this once
@@ -2612,6 +2651,10 @@ private:
         // GPU: shared expert + cached routed experts, submitted right away via submit_chain() so they run
         // in parallel while the CPU computes the uncached experts
         gpu_.begin();
+        if (packed) {
+            gpu_.copy(htab_, htab_comb_, comb_.b, comb_.off, (VkDeviceSize)n * TK * 4);
+            gpu_.barrier();
+        }
         if (!xcopies_.empty()) {
             for (const XCopy& c : xcopies_) gpu_.copy(xarena_[l], (VkDeviceSize)c.e * g.slot_size, c.dst, c.doff, g.slot_size);
             gpu_.barrier();
@@ -2724,7 +2767,7 @@ private:
             rows_up++;
         }
         if (rows_up) gpu_.copy(hcy_, 0, cy16_.b, cy16_.off, (VkDeviceSize)rows_up * H * 2);
-        gpu_.copy(htab_, htab_comb_, comb_.b, comb_.off, (VkDeviceSize)n * TK * 4);
+        if (!packed) gpu_.copy(htab_, htab_comb_, comb_.b, comb_.off, (VkDeviceSize)n * TK * 4);
         gpu_.barrier();
         PcMoeCombineHc pc{x_addr, inj_cur_.addr(), sgate_.addr(), sy_.addr(), ey_.addr(), cy16_.addr(), comb_.addr(),
                           selw_.addr(), (uint32_t)H, (uint32_t)c_.hc, (uint32_t)TK, gpu_rows, inj_parts_ ? 1u : 0u};
@@ -2755,6 +2798,8 @@ private:
         if (filling_) fills_landed();
         ensure_kv(pos_ + n);
         const int H = c_.hidden, HC = c_.hc_dim();
+        const bool broadcast = n > NT && c_.hc > 1;
+        const int embedding_stride = broadcast ? H : HC;
         float* hx = (float*)hx_->map;
         for (int t = 0; t < n; t++) toks_[pos_ + t] = tokens[t];
         if (trace_) {  // QW_TRACE: [0, position, n, tokens[n]]
@@ -2765,9 +2810,10 @@ private:
         auto te0 = std::chrono::steady_clock::now();
         cpu_.parallel_for(n, [&](int64_t b, int64_t e) {
             for (int64_t t = b; t < e; t++) {
-                float* x = hx + (size_t)t * HC;
+                float* x = hx + (size_t)t * embedding_stride;
                 gq::dequant_row(w_.embed.type, w_.embed.row(tokens[t]), H, x);
-                for (int s = 1; s < c_.hc; s++) std::memcpy(x + (size_t)s * H, x, H * sizeof(float));
+                if (!broadcast)
+                    for (int s = 1; s < c_.hc; s++) std::memcpy(x + (size_t)s * H, x, H * sizeof(float));
                 if (ple_hist_) q4_ple_embed(c_, w_, toks_.data(), pos_ + (int)t, (float*)hemb_->map + (size_t)t * H);
             }
         }, 4);
@@ -2821,7 +2867,9 @@ private:
         up_.flush();
         if (stream) {  // the copy engine is the stream's for this pass
             if (filling_) fills_landed();
-            stream_begin();
+            // Short follow-up batches can outrun the copy engine. Prefetch recurrently used
+            // experts and copy any other selected expert into the unused tail after routing.
+            stream_begin(tune_5090_prompt_ && !xarena_.empty() && pos_ > 0 && n <= 6144);
         }
         tick_++;
         if (ema_ > 0) { const float k = 1.f - 1.f / ema_; for (float& h : heat_) h *= k; }
@@ -2844,7 +2892,12 @@ private:
         gpu_.begin();
         const auto layer_start = timed ? Clock::now() : Clock::time_point{};
         if (timed) moe_end_ = layer_start;
-        gpu_.copy(hx_, 0, x_.b, x_.off, (VkDeviceSize)n * HC * 4);
+        if (broadcast) {
+            PcHc pc{hx_->addr, 0, x_.addr(), (uint32_t)H, (uint32_t)c_.hc, 0};
+            gpu_.dispatch("q4_hc_broadcast", pc, groups(H / 4, 256), n);
+        } else {
+            gpu_.copy(hx_, 0, x_.b, x_.off, (VkDeviceSize)n * HC * 4);
+        }
         if (ple_hist_) gpu_.copy(hemb_, 0, emb_.b, emb_.off, (VkDeviceSize)n * H * 4);
         gpu_.barrier();
         std::vector<QsaUpdate> deferred;
