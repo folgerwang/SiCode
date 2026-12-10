@@ -122,7 +122,7 @@ Set `QW_PAIRED_EXPERTS=1` to try the Vulkan CPU expert path that computes gate a
 same worker and applies SwiGLU to each row tile immediately. The default (`0`) runs the projections
 and activation separately. Both settings use full expert routing unless tail skipping is enabled independently.
 
-On the desktop RTX 4090, Vulkan enables GPU token selection and uses a shared expert arena when RAM permits.
+Vulkan uses a shared expert arena by default when RAM permits. On the desktop RTX 4090, it also enables GPU token selection.
 Its draft head proposes from the first 65,536 vocabulary entries after an in-range token and uses the full head
 after a higher token ID. The trunk verifies proposals against the entire vocabulary. Draft acceptance updates
 the draft layer's KV cache directly. The controls below can be set before starting the engine.
@@ -133,7 +133,7 @@ the draft layer's KV cache directly. The controls below can be set before starti
 | `QW_DRAFT_VOCAB=N` | Size of the draft vocabulary prefix. Set `0` for full-vocabulary proposals. Other GPUs default to `0`. |
 | `QW_PROJECT_QSA=1` | Projects sparse-attention keys and queries on the GPU for supported prompt batches. CPU block selection overlaps the main attention projections. |
 | `QW_GPU_ROUTE=1` | Builds resident expert groups and token row indices on the GPU for short decode windows. Used with full routing and with direct expert copies off. |
-| `QW_SHARED_ARENA=1` | Lets CPU workers read native-layout expert weights from the same host arena used for GPU transfers. Q8 CPU rows still use their original GGUF layout. The memory check includes those rows and space for the source layer being packed. Existing `QW_DIRECT` and `QW_DIRECT_FRAC` settings control missed-expert transfers. |
+| `QW_SHARED_ARENA` | Defaults to `1` on Vulkan. When the host expert arena is available, CPU workers read native-layout weights from the same arena used for GPU transfers. Q8_0 and Q6_K CPU rows use their original GGUF layout. Set `0` to read all CPU expert weights from the GGUF. |
 | `QW_WINDOW_TIMING=1` | Prints seconds spent in each stage of a short trunk pass, including command recording, expert work, and output handling. |
 | `QW_CLASS_PROFILE=1` | Divides the expert-cache byte budget between weight formats by ranked expert usage. Uses the standard allocation until an expert profile is available. |
 | `QW_SUFFIX_DRAFT=N` | On a repeated sequence of at least four tokens, tries its earlier continuation as a draft. Use `1` for the normal verification window or up to `7` for longer matches on Vulkan. The trunk verifies every proposal. `--draft` controls the MTP head's lookahead. |

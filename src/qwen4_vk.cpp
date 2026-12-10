@@ -187,11 +187,10 @@ public:
         if (c.head_dim != 256 || c.lin_k_dim != 128 || c.lin_v_dim != 128 || c.conv_kernel != 4 || c.hidden % 256 ||
             c.n_experts > 1024 || c.rope_dim > 256)
             throw std::runtime_error("model dimensions not supported by the Vulkan shaders");
-        // These defaults were measured on the 4090. The arena still checks available RAM.
+        // These defaults were measured on the 4090.
         if (std::strcmp(gpu_.device_name(), "NVIDIA GeForce RTX 4090") == 0) {
             direct_dense_ = true;
             tune_prompt_cache_ = c.hidden == 2560 && c.n_layers == 48 && c.n_experts == 512;
-            if (!std::getenv("QW_SHARED_ARENA")) shared_arena_ = true;
             if (!std::getenv("QW_GPU_SELECT")) gpu_select_ = true;
             if (!std::getenv("QW_DRAFT_VOCAB")) draft_vocab_ = 65536;
         }
@@ -225,7 +224,7 @@ public:
     // Touches the pages of the experts the CPU will compute, most used first: the first access to a page of the
     // mapped GGUF is a page fault (and a disk read if the file is not cached), which would otherwise land in
     // the middle of the first replies.
-    bool shared_arena_ = std::getenv("QW_SHARED_ARENA") && std::atoi(std::getenv("QW_SHARED_ARENA")) != 0;
+    const bool shared_arena_ = !std::getenv("QW_SHARED_ARENA") || std::atoi(std::getenv("QW_SHARED_ARENA")) != 0;
     bool arena_ready_ = false;
     void warm_experts() {
         auto t0 = std::chrono::steady_clock::now();
