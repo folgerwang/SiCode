@@ -130,6 +130,11 @@ expert a second time in host memory in the layout the card reads. The hottest mi
 copied to the card inside that layer and run there, and a long prompt's experts are streamed without repacking.
 `QW_ARENA=0` turns this off.
 
+For Vulkan, CUDA and Strata comparisons, record the OS-visible RAM, available RAM at launch and after
+model loading, peak process working set, minimum available RAM, expert residency and GPU cache size
+alongside prompt throughput. Model mappings and the OS file cache also consume RAM. Measure startup
+separately and record the prompt chunk sizes. See [benchmarking host memory](docs/flash-next-host-memory.md).
+
 For Flash-Next prompt processing, both GPU backends use cached GPU experts plus CPU misses below 1,024 input tokens.
 Longer inputs stream experts to the GPU. With the host expert arena, Vulkan uses 8,192-token chunks and finishes in
 one pass when up to 12,288 tokens remain. CUDA tries up to 32,768 tokens per chunk. Both reduce the chunk if its
