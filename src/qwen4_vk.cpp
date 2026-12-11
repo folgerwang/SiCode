@@ -2654,10 +2654,12 @@ private:
         if (packed) {
             gpu_.copy(htab_, htab_comb_, comb_.b, comb_.off, (VkDeviceSize)n * TK * 4);
             gpu_.barrier();
+            gpu_.mark("route_table_upload");
         }
         if (!xcopies_.empty()) {
             for (const XCopy& c : xcopies_) gpu_.copy(xarena_[l], (VkDeviceSize)c.e * g.slot_size, c.dst, c.doff, g.slot_size);
             gpu_.barrier();
+            gpu_.mark(st ? "prompt_demand_upload" : "decode_expert_upload");
         }
         mat(g.sgate, xn_.addr(), sgate_.addr(), n, H, 0, 0, "shared_gate");
         mat_swiglu(g.sh_gate, g.sh_up, xn_.addr(), sact_.addr(), n);
