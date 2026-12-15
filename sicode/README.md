@@ -77,7 +77,38 @@ The local and the cloud side keep separate conversations: consecutive local requ
 cloud and mix requests continue the cloud model's, and neither sees the other's. A mix request that hands off
 work starts the local conversation afresh.
 
-### In a session
+### Orbit project memory
+
+Choose **Orbit → Use Orbit for this task** in the browser or enter `/orbit on` in the terminal.
+Start a terminal session in Orbit with `sicode --orbit`.
+Saving a goal or preference and running a saved goal also activate Orbit. From either chat, enter
+`Project goal: Keep Vulkan prompt speed within 10% of Strata` or
+`Remember for this project: Prefer complete-answer speed over RAM savings`.
+Orbit uses the local text model for the entire conversation, including retries and follow-ups. It skips the
+cloud monitor and rejects media attachments. Saved goals and preferences are included only in Orbit prompts.
+The workspace's cloud share and terminal routing prefixes have no effect in Orbit. Start a new browser task
+or use `/orbit off` in the terminal to resume normal routing.
+
+Use the ID from the saved goal in these terminal commands (the browser provides matching buttons):
+
+```text
+/orbit watch 1 src/qwen4_vk.cpp
+/orbit remind 1 2027-01-15
+/orbit run 1
+/orbit reviewed 1
+/orbit done 1
+```
+
+Each goal can watch one workspace file. The browser checks for changes when opening a task or the Orbit panel and on
+window focus. The visible browser also refreshes its review count once a minute while the panel is closed.
+Dated reminders become due on the machine's local date and remain visible until cleared, rescheduled or completed.
+The terminal checks at startup and on `/orbit`. Files up to 8 MiB are compared by content, larger
+files by size and modification time. A changed or deleted file flags its goal for review. **Run locally** starts a
+normal local agent turn under the current workspace permissions. Marking a goal reviewed updates its file baseline.
+Completing a goal or forgetting a preference removes it from future prompt additions. Existing conversation history
+is retained. The store lives in `~/.sicode/project-memory.sqlite3` and is shared across tasks in the same folder.
+
+### Session commands
 
 Replies are printed as they are written, each tool call is shown as it runs, and each file change is shown as a
 diff. Ctrl+C stops the current reply and keeps the conversation.

@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__, planners, sysinfo
+from . import orbit
 from .router_ml import PROVIDER_COST, RuntimeRouterML
 from .cli import (ARCHITECT_PROMPT, ARCHITECT_TOOLS, DELEGATE, SOLO_API_PROMPT, COMPACT_REQUEST, FALLBACK_MODELS, INIT_REQUEST, INSTRUCTION_FILES,
                   MODEL_ALIASES, MODES, vram_cap, have_credentials, load_config, load_saved_key, save_config, short, valid_input)
@@ -99,6 +100,7 @@ class Task:
     def __init__(self, workspace, tid=None):
         self.id = tid or uuid.uuid4().hex[:12]
         self.title = "New task"
+        self.orbit_mode = False
         self.workspace = workspace
         self.created = time.time()
         self.elapsed = 0.0
@@ -121,7 +123,7 @@ class Task:
 
     def head(self):
         return {"id": self.id, "title": self.title, "workspace": self.workspace, "created": self.created,
-                "elapsed": self.elapsed, "started": self.started}
+                "elapsed": self.elapsed, "started": self.started, "orbit_mode": self.orbit_mode}
 
     def save(self):
         os.makedirs(TASKS_DIR, exist_ok=True)
@@ -136,6 +138,11 @@ class Task:
             d = json.load(f)
         t = Task(d["workspace"], d["id"])
         t.title, t.created, t.items, t.summary = d["title"], d["created"], d["items"], d.get("summary", "")
+        # Older goal runs stored only the generated request in the transcript.
+        saved_mode = d.get("orbit_mode", d.get("beacon_mode", d.get("muse_mode")))
+        t.orbit_mode = bool(saved_mode) if saved_mode is not None else any(
+            it.get("type") == "user" and it.get("text", "").startswith(orbit.GOAL_PREFIX)
+            for it in t.items)
         t.elapsed = float(d.get("elapsed") or 0.0)
         t.sessions = d.get("sessions") or {}
         t.session_upto = d.get("session_upto") or {}
@@ -456,8 +463,8 @@ class Web:
             t.rev += 1
             self.send({"op": "append", "task": t.id, "rev": t.rev, "id": item["id"], "text": text})
 
-    def update(self, item, **fields):
-        t = self.task
+    def update(self, item, *, task=None, **fields):
+        t = self.task if task is None else task
         with self.lock:
             if fields.get("status") == "running" and "ts" not in item and "ts" not in fields:
                 fields["ts"] = time.time()
@@ -543,10 +550,18 @@ class Web:
             name = next((m["label"] for m in local_models((self.a.worker_model,)) if os.path.normcase(m["path"]) ==
                          os.path.normcase(self.a.worker_model)), os.path.basename(self.a.worker_model))
             note = self.add(type="note", text=f"Loading the local model {name} ...", status="running", progress=0.05)
+            # The engine reports progress on a separate thread without the request's task context.
+            owner = self.task
+
+            def loading(pct, stage):
+                with self.lock:
+                    if note.get("status") == "running":
+                        self.update(note, task=owner, text=f"Loading {name}: {stage} ...", progress=pct)
+
             t0 = time.time()
             self.engine = Engine(
                 self.a.exe, self.a.worker_model, self.a.backend, vram_cap_gb=vram_cap(self.a),
-                on_progress=lambda pct, stage: self.update(note, text=f"Loading {name}: {stage} ...", progress=pct),
+                on_progress=loading,
             )
             self.update(note, text=f"{name} ready in {time.time() - t0:.0f} s "
                                    f"(context {self.engine.ctx:,} tokens)", status="done", progress=1.0)
@@ -560,10 +575,23 @@ class Web:
                     return name, clip(f.read(), 12000)
         return None, ""
 
-    def run_local(self, text, prompt, fresh, seed_stream=True):
+    def run_local(self, text, prompt, *, prior=None):
         """One request on the local model, streamed into the task. Returns (answer, stats)."""
         with self.engine_lock:
             engine = self.start_engine()
+            # Determine ownership only after the previous local task has released the engine.
+            t = self.task
+            fresh = prior is None or not (self.local_open and self.engine_task == t.id)
+            if prior is None:  # delegated brief
+                self.engine_task, self.local_open = None, False
+            else:
+                if fresh:
+                    seed = t.summary or prior
+                    if seed:
+                        text = f"Summary of the conversation so far:\n{seed}\n\nThe user's next request:\n{text}"
+                else:
+                    text = self._with_missing_context(t, "local", text, prior=prior, has_session=True)
+                self.engine_task, self.local_open = t.id, True
             cur = {"think": None, "answer": None}
 
             def think(t):
@@ -605,7 +633,7 @@ class Web:
 
             def _run_watchdog():
                 done_ev = threading.Event()
-                if self.watchdog_minutes > 0:
+                if not self.task.orbit_mode and self.watchdog_minutes > 0:
                     run_ctx = self._run()
                     threading.Thread(
                         target=self._local_watchdog,
@@ -742,16 +770,8 @@ class Web:
 
     def local_turn(self, text, prior):
         t = self.task
-        fresh = not (self.local_open and self.engine_task == t.id)
-        if fresh:
-            seed = t.summary or prior
-            if seed:
-                text = f"Summary of the conversation so far:\n{seed}\n\nThe user's next request:\n{text}"
-        else:
-            text = self._with_missing_context(t, "local", text, prior=prior, has_session=True)
-        self.engine_task, self.local_open = t.id, True
         t0 = time.time()
-        _, stats = self.run_local(text, DIRECT_PROMPT, fresh)
+        _, stats = self.run_local(text, DIRECT_PROMPT, prior=prior)
         t.session_upto["local"] = len(t.items)
         speed = stats["gen_tokens"] / max(stats["gen_s"], 1e-9)
         self.add(type="stats", text=f"Local model: {stats['steps']} steps, {stats['gen_tokens']:,} tokens at "
@@ -776,11 +796,10 @@ class Web:
         self.ws.changed.clear()
         by, self.by = self.by, "l" if self.by else ""
         item = self.add(type="delegate", text=brief, status="running")
-        self.engine_task, self.local_open = None, False  # the engine now holds this brief
         self.sub = True
         t0 = time.time()
         try:
-            report, stats = self.run_local(brief, WORKER_PROMPT, True)
+            report, stats = self.run_local(brief, WORKER_PROMPT)
         finally:
             self.sub = False
             self.by = by
@@ -1096,10 +1115,14 @@ class Web:
         turn_item_start = len(task.items)
         t0 = time.monotonic()
         tokens_before = self.usage["local"] + self.usage["in"] + self.usage["out"] + self.usage["cloud_est"]
-        c_ratio = self.project_cloud_ratio.get(os.path.realpath(task.workspace), 10)
+        c_ratio = 0 if task.orbit_mode else self.project_cloud_ratio.get(os.path.realpath(task.workspace), 10)
         used_p, used_ef, ok = "local", self.a.worker_effort, False
         prompt_text = text
         try:
+            if task.orbit_mode:
+                route = "local"
+                if media:
+                    raise ValueError(orbit.TEXT_ONLY)
             prior = task.transcript()
             media_items = self._save_media(task, media)
             if media_items and route == "local":
@@ -1134,6 +1157,8 @@ class Web:
                     self._record_planner_usage("api")
                     self.claude_turn(prompt_text, solo=route == "cloud", media_items=media_items, prior=prior)
             else:
+                if task.orbit_mode:
+                    prompt_text = orbit.ProjectMemory(self.ws.root).with_context(prompt_text)
                 self.local_turn(prompt_text, prior)
             ok = True
         except KeyboardInterrupt:
@@ -1202,6 +1227,10 @@ class Web:
         with self.lock:
             if task.id in self.active:
                 return False
+            if task.orbit_mode:
+                if media:
+                    raise ValueError(orbit.TEXT_ONLY)
+                route = "local"
             self.run_id += 1
             rid = self.run_id
             run_ctx = {
@@ -1381,6 +1410,30 @@ class Web:
 
     # --- what the page asks for ---
 
+    def _orbit_command(self, task, command):
+        memory = orbit.ProjectMemory(task.workspace)
+        action, _, arg = command.strip().partition(" ")
+        if action not in ("on", "run", "goal", "remember"):
+            return memory.command(command)
+        goal = memory.goal(arg.strip()) if action == "run" else None
+        with self.lock:
+            if task.id in self.active:
+                raise ValueError("Wait for the current request to finish before starting Orbit.")
+            message = memory.command(command) if action in ("goal", "remember") else "Orbit is local only."
+            # Keep this transcript local across follow-ups, restarts and later server sessions.
+            if not task.orbit_mode:
+                task.orbit_mode = True
+                try:
+                    task.save()
+                except OSError:
+                    task.orbit_mode = False
+                    raise
+            if goal:
+                self._start_work(task, goal, "local")
+                return "Started local work on this goal."
+        self.push_state()
+        return message
+
     def api(self, path, q, body):
         if path == "/api/state":
             return self.state()
@@ -1423,6 +1476,18 @@ class Web:
             if not t:
                 return {"error": "no such task"}
             return {**t.head(), "rev": t.rev, "items": t.items, "changed": sorted(t.changed), "undo": len(t.undo)}
+        if path == "/api/orbit":
+            t = self.tasks.get(body.get("task") or q.get("task", ""))
+            if not t:
+                return {"error": "No such task."}
+            memory = orbit.ProjectMemory(t.workspace)
+            message = ""
+            if "command" in body:
+                command = body["command"]
+                if not isinstance(command, str):
+                    return {"error": "Expected an Orbit command."}
+                message = self._orbit_command(t, command)
+            return {"entries": memory.entries(check_files=True), "message": message, "orbit_mode": t.orbit_mode}
         if path == "/api/new":
             root = os.path.realpath(body.get("workspace") or self.a.dir)
             if not os.path.isdir(root):
@@ -1437,6 +1502,11 @@ class Web:
             media = body.get("media") or []
             if not t or (not text and not media):
                 return {"error": "nothing to send"}
+            capture = orbit.capture_request(text)
+            if media and (t.orbit_mode or capture is not None):
+                return {"error": orbit.TEXT_ONLY}
+            if capture is not None:
+                return {"orbit_message": self._orbit_command(t, capture)}
             if not text and media:
                 text = "Please inspect the attached media."
             if not self._start_work(t, text, body.get("route"), media=media):

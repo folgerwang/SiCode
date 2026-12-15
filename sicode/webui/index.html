@@ -85,6 +85,27 @@ button.danger:hover:not(:disabled) { background: rgba(190, 40, 40, .08); }
 #simframe { flex: 1; width: 100%; border: 0; background: #fff; min-height: 0; }
 .chip { font-size: 12px; border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; color: var(--dim);
   max-width: 340px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: none; }
+.orbit-icon { flex: none; width: 20px; height: 20px; color: var(--accent); }
+.orbit-satellite { transform: translateX(15px); }
+@keyframes orbit-revolve {
+  from { transform: rotate(0deg) translateX(15px) rotate(0deg); }
+  to { transform: rotate(360deg) translateX(15px) rotate(-360deg); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .orbit-satellite { animation: orbit-revolve 5s linear infinite; }
+}
+#orbitOpen { display: inline-flex; flex: none; align-items: center; gap: 6px; padding: 4px 11px 4px 8px; font-weight: 600; color: var(--text); }
+#orbitOpen.active { color: var(--accent); border-color: currentColor; background: color-mix(in srgb, var(--accent) 9%, transparent); }
+#orbitCount { color: var(--accent-text); background: var(--accent); border-radius: 10px; padding: 0 5px; font-size: 11px; }
+#orbitTitle { display: flex; gap: 9px; align-items: center; }
+#orbitTitle .orbit-icon { width: 28px; height: 28px; }
+#orbitDlg { width: min(540px, 92vw); }
+#orbitInfo { margin: 0 0 12px; }
+#orbitEntries section { margin: 14px 0; padding-top: 12px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+#orbitEntries p { margin: 4px 0; }
+#orbitForm { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 14px; }
+#orbitForm button { margin-top: 12px; }
+#orbitStatus:empty { margin: 0; }
 #scroll { flex: 1; overflow-y: auto; padding: 22px 24px 8px; }
 #feed { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
 .empty { max-width: 620px; margin: 9vh auto 0; text-align: center; }
@@ -162,6 +183,18 @@ details.think div { white-space: pre-wrap; border-left: 2px solid var(--line); p
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .seg button { border: 0; border-radius: 0; background: none; padding: 4px 10px; font-size: 12.5px; color: var(--dim); }
 .seg button.on { background: var(--line); color: var(--text); font-weight: 600; }
+#maintabs { flex: none; white-space: nowrap; }
+#maintabs [data-tab="chat"] { display: grid; place-items: center; }
+#maintabs button:focus-visible { outline-offset: -2px; }
+@keyframes chat-dot {
+  0%, 32%, 100% { transform: translateY(0); opacity: .7; }
+  16% { transform: translateY(-2.5px); opacity: 1; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #maintabs [data-tab="chat"] circle { animation: chat-dot 1.8s ease-in-out infinite; }
+  #maintabs [data-tab="chat"] circle:nth-of-type(2) { animation-delay: .15s; }
+  #maintabs [data-tab="chat"] circle:nth-of-type(3) { animation-delay: .3s; }
+}
 #bar select { border: 1px solid var(--line); background: none; border-radius: 8px; padding: 4px 6px; font-size: 12.5px; }
 #bar .sp { flex: 1; }
 #hint { max-width: 780px; margin: 6px auto 0; font-size: 11.5px; color: var(--dim); text-align: center; }
@@ -203,9 +236,26 @@ dialog input[type=text], dialog input[type=password], dialog select { width: 100
 
 @media (max-width: 1100px) { body { grid-template-columns: 220px minmax(0, 1fr); } #info { display: none; } }
 @media (max-width: 700px) { body { grid-template-columns: minmax(0, 1fr); } #side { display: none; } #scroll, #compose { padding-left: 14px; padding-right: 14px; } }
+@media (max-width: 540px) {
+  #head { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; padding: 10px 14px; }
+  #tasktime { grid-row: 2; grid-column: 1 / 3; justify-self: start; }
+  #folder { grid-row: 2; grid-column: 3; justify-self: end; max-width: 150px; }
+}
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="orbitMark" viewBox="-1 -1 34 34" fill="currentColor">
+    <g transform="translate(16 16) rotate(-38)">
+      <circle r="6" />
+      <ellipse rx="15" ry="9" fill="none" stroke="currentColor" stroke-width="2"/>
+      <!-- Flatten the circular path and compensate for the scale so the satellite stays round. -->
+      <g transform="scale(1 .6)">
+        <g class="orbit-satellite"><ellipse rx="3.3" ry="5.5" fill="#e69725"/></g>
+      </g>
+    </g>
+  </symbol>
+</svg>
 <div id="top" aria-label="Memory and cache">
   <div class="g" id="g-ram" title="Physical memory in use on this computer"><span>RAM</span><div class="bar"><i></i></div><b>-</b></div>
   <div class="g" id="g-vram" title="GPU memory in use, by every program"><span>VRAM</span><div class="bar"><i></i></div><b>-</b></div>
@@ -222,8 +272,18 @@ dialog input[type=text], dialog input[type=password], dialog select { width: 100
 <main id="main">
   <div id="head">
     <h2 id="title"></h2>
+    <button class="chip" id="orbitOpen" title="Workspace goals and preferences" aria-haspopup="dialog" aria-controls="orbitDlg">
+      <svg class="orbit-icon" aria-hidden="true"><use href="#orbitMark"/></svg>
+      Orbit <span id="orbitCount" hidden></span>
+    </button>
     <div class="seg" id="maintabs" title="Switch between Chat, Split (both at once), and App Simulation">
-      <button data-tab="chat" class="on">Chat</button>
+      <button data-tab="chat" class="on" title="Chat" aria-label="Chat">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M8 3.5h8a5.5 5.5 0 0 1 5.5 5.5v3.5A5.5 5.5 0 0 1 16 18H10l-5.5 3v-4.25a5.5 5.5 0 0 1-2-4.25V9A5.5 5.5 0 0 1 8 3.5Z"
+                fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          <circle cx="7.5" cy="11" r="1.2"/><circle cx="12" cy="11" r="1.2"/><circle cx="16.5" cy="11" r="1.2"/>
+        </svg>
+      </button>
       <button data-tab="split">Split</button>
       <button data-tab="sim">App Sim</button>
     </div>
@@ -276,6 +336,18 @@ dialog input[type=text], dialog input[type=password], dialog select { width: 100
 </aside>
 
 <dialog id="filedlg"><div class="dh"><h3 id="filename"></h3><div class="seg" id="fileview"><button data-v="text" class="on">File</button><button data-v="diff">Changes</button></div><button class="ghost" data-close>Close</button></div><div class="db"><pre id="filebody"></pre></div></dialog>
+<dialog id="orbitDlg" aria-labelledby="orbitTitle"><div class="dh"><h3 id="orbitTitle">
+  <svg class="orbit-icon" aria-hidden="true"><use href="#orbitMark"/></svg>
+  Orbit · Local model only</h3><button class="ghost" data-close>Close</button></div><div class="db">
+  <p id="orbitInfo" class="dim"></p>
+  <button id="orbitEnable" class="primary" hidden>Use Orbit for this task</button>
+  <div id="orbitEntries"></div>
+  <form id="orbitForm"><label for="orbitKind">Save to this workspace</label>
+  <select id="orbitKind"><option value="goal">Goal</option><option value="remember">Preference</option></select>
+  <label for="orbitText">Description</label><input type="text" id="orbitText" required maxlength="500">
+  <button class="primary" type="submit">Save</button></form>
+  <p class="dim" role="status" id="orbitStatus"></p>
+</div></dialog>
 <dialog id="dirdlg"><div class="dh"><h3>New task: choose the working folder</h3><button class="ghost" data-close>Close</button></div><div class="db">
   <label for="dirinput">Folder path (type or paste one and press Enter, or pick below)</label>
   <div style="display:flex;gap:8px"><input type="text" id="dirinput" class="mono" autocomplete="off" spellcheck="false"><button id="dirgo">Open</button><button id="dirbrowse" title="Open the Windows folder dialog">Browse...</button></div>
@@ -757,7 +829,21 @@ function renderBar() {
   if (!m.options.length) for (const k of Object.keys(st.modes)) m.append(new Option({ask: 'Ask before changes', edits: 'Ask before commands', auto: 'Never ask'}[k] || k, k));
   m.value = st.mode; m.title = st.modes[st.mode];
   const curTask = st.tasks.find(x => x.id === cur);
-  const ratio = curTask ? ((st.project_cloud_ratio || {})[curTask.workspace] ?? 10) : 10;
+  const outdated = !!task && typeof orbitMode(task) !== 'boolean';
+  const localOrbit = !!(orbitMode(curTask) || orbitMode(task));
+  $('orbitOpen').classList.toggle('active', localOrbit);
+  const ratio = localOrbit ? 0 : (st.project_cloud_ratio || {})[curTask?.workspace] ?? 10;
+  $('cloudmix').disabled = localOrbit;
+  $('attach').disabled = localOrbit;
+  $('attach').title = localOrbit ? 'Orbit supports text and workspace files' : 'Attach image, video or audio';
+  $('orbitEnable').hidden = localOrbit;
+  $('orbitEnable').disabled = outdated;
+  $('orbitForm').hidden = outdated;
+  $('orbitInfo').textContent = localOrbit
+    ? 'This task stays local. Start a new task to use cloud or mix.'
+    : 'Enable Orbit or save a goal or preference to keep this task and its follow-ups on your local model.';
+  $('text').placeholder = localOrbit ? 'Ask Orbit about this workspace' : 'Describe a task, or ask about this folder (paste or drop images, videos or audio)';
+  if (outdated) $('orbitInfo').textContent = 'This server predates local-only Orbit. Open the updated SiCode server to continue.';
   route = ratio <= 0 ? 'local' : ratio >= 100 ? 'cloud' : 'hybrid';
   const plId = (route === 'hybrid' && st.mix_auto && st.primary_planner) ? st.primary_planner : st.planner;
   const brand = {codex: 'Codex', agy: 'Antigravity', codebuddy: 'CodeBuddy', tcloud: 'TClaude'}[plId] || 'Claude';
@@ -767,7 +853,7 @@ function renderBar() {
   const hasUser = items.some(it => it && it.type === 'user');
   $('restart').hidden = !(mine || (cur && hasUser));
   $('cloudmix').value = ratio; $('cloudmixv').textContent = ratio + '%';
-  $('allocmode').textContent = ratio <= 0 ? '(Local)' : ratio >= 100 ? '(' + brand + ' only)' : '(Mix · ' + brand + ')';
+  $('allocmode').textContent = localOrbit ? '(Orbit · local only)' : ratio <= 0 ? '(Local)' : ratio >= 100 ? '(' + brand + ' only)' : '(Mix · ' + brand + ')';
   updateTimers();
   $('undo').disabled = !undoN || mine; $('compact').disabled = mine || st.ctx_task !== cur;
   $('unload').disabled = !st.engine || isBusy(st.ctx_task || cur);
@@ -799,9 +885,9 @@ function renderBar() {
   const pLabel = activeCloud === 'api' ? st.model.replace('claude-', '') + ' (' + (pe || st.effort) + ')'
     : activeCloud === 'agy' ? agyLabel + (pe ? ' (' + pe + ')' : '')
     : (pm ? pm + (pe ? ' (' + pe + ')' : '') : ((st.planners.find(x => x.id === activeCloud) || {}).label || activeCloud) + (pe ? ' (' + pe + ')' : ''));
-  c.append(kv('Cloud model', (st.mix_auto !== false ? 'ML Auto · ' : '') + pLabel));
+  if (!localOrbit) c.append(kv('Cloud model', (st.mix_auto !== false ? 'ML Auto · ' : '') + pLabel));
   const enabledCloud = (st.planners || []).filter(p => p.installed && p.enabled);
-  if (enabledCloud.length) {
+  if (!localOrbit && enabledCloud.length) {
     const hdr = el('div', 'kv'); hdr.style.cssText = 'margin-top:6px;cursor:pointer;user-select:none';
     const titleSpan = el('span', '', (window._cloudUsageOpen ? '▾ ' : '▸ ') + 'Cloud usage');
     hdr.append(titleSpan, el('b', '', enabledCloud.length + ' active'));
@@ -920,11 +1006,15 @@ $('g-toks').onclick = async () => {
 async function openTask(id) {
   const t = await api('/api/task?id=' + id);
   if (t.error) return;
+  const workspaceChanged = task && task.workspace !== t.workspace;
   cur = id; task = t; items = t.items; rev = t.rev; changed = t.changed; undoN = t.undo;
   localStorage.setItem('sicode-task', id);
   $('title').textContent = t.title; $('folder').textContent = t.workspace.split(/[\\/]/).filter(Boolean).slice(-2).join(' / '); $('folder').title = 'Working folder: ' + t.workspace + (items.length ? '' : '\nClick to choose another');
   openDirs.clear();
   renderFeed(); renderSide(); renderBar(); renderChanged(); renderTree($('tree'), '');
+  setOrbitCount(0);
+  if (workspaceChanged && $('orbitDlg').open) $('orbitDlg').close();
+  refreshOrbit();
   refreshSimStatus(true);
   $('text').focus();
 }
@@ -933,6 +1023,82 @@ async function newTask(workspace) {
   if (t.error) { alert(t.error); return; }
   await openTask(t.id);
 }
+let orbitRequest = 0;
+// A running server can serve this updated page before its Python code restarts.
+function orbitMode(t) { return t?.orbit_mode ?? t?.beacon_mode ?? t?.muse_mode; }
+function setOrbitCount(count) {
+  const badge = $('orbitCount');
+  badge.hidden = !count;
+  badge.textContent = count || '';
+  $('orbitOpen').setAttribute('aria-label', count ? 'Orbit · ' + count + ' to review' : 'Orbit');
+}
+async function refreshOrbit(command) {
+  const id = cur, seq = ++orbitRequest;
+  if (!id || typeof orbitMode(task) !== 'boolean') return false;
+  const endpoint = 'orbit_mode' in task ? 'orbit' : 'beacon_mode' in task ? 'beacon' : 'muse';
+  const url = '/api/' + endpoint;
+  try {
+    const r = command === undefined ? await api(url + '?task=' + encodeURIComponent(id))
+      : await api(url, {task: id, command});
+    if (id !== cur || seq !== orbitRequest) return false;
+    if (r.error) throw new Error(r.error);
+    if (typeof orbitMode(r) !== 'boolean') throw new Error('Restart SiCode to use local-only Orbit.');
+    if (orbitMode(r) && !orbitMode(task)) {
+      task[endpoint + '_mode'] = true;
+      renderBar();
+    }
+    const box = $('orbitEntries');
+    box.replaceChildren();
+    let reviewCount = 0;
+    for (const item of r.entries) {
+      const group = el('section');
+      group.append(el('strong', '', item.kind === 'goal' ? 'Goal' : 'Preference'), el('p', '', item.text));
+      const button = (label, action) => {
+        const b = el('button', 'ghost', label);
+        b.onclick = action;
+        group.append(b);
+      };
+      if (item.kind === 'goal') {
+        if (item.changed || item.due) reviewCount++;
+        if (item.day) group.append(el('p', item.due ? '' : 'dim', (item.due ? 'Review due ' : 'Review on ') + item.day));
+        button('Set reminder', () => {
+          const day = prompt('Review date (YYYY-MM-DD)', item.day || '');
+          if (day) refreshOrbit('remind ' + item.id + ' ' + day);
+        });
+        if (item.day) button('Clear reminder', () => refreshOrbit('remind ' + item.id + ' off'));
+        if (item.file) group.append(el('p', 'dim', item.file));
+        if (item.watch_error) group.append(el('p', 'dim', item.watch_error));
+        if (item.changed) {
+          group.append(el('p', '', 'Watched file changed. Review this goal.'));
+          button('Mark reviewed', () => refreshOrbit('reviewed ' + item.id));
+        }
+        button('Run locally', async () => { if (await refreshOrbit('run ' + item.id)) $('orbitDlg').close(); });
+        button('Watch file', () => {
+          const file = prompt('Workspace-relative file to watch', item.file || '');
+          if (file) refreshOrbit('watch ' + item.id + ' ' + file);
+        });
+        button('Complete', () => refreshOrbit('done ' + item.id));
+      } else button('Forget', () => refreshOrbit('forget ' + item.id));
+      box.append(group);
+    }
+    if (!r.entries.length) box.append(el('p', 'dim', 'No saved goals or preferences.'));
+    setOrbitCount(reviewCount);
+    $('orbitStatus').textContent = command === 'on' ? 'Orbit is local only.' : r.message;
+    return true;
+  } catch (e) {
+    if (cur === id && seq === orbitRequest) $('orbitStatus').textContent = e.message;
+    return false;
+  }
+}
+$('orbitOpen').onclick = () => { if (cur) { $('orbitDlg').showModal(); refreshOrbit(); } };
+$('orbitEnable').onclick = async () => { if (await refreshOrbit('on')) $('orbitDlg').close(); };
+$('orbitForm').onsubmit = async e => {
+  e.preventDefault();
+  const field = $('orbitText'), text = field.value.trim();
+  if (text && await refreshOrbit($('orbitKind').value + ' ' + text)) field.value = '';
+};
+window.addEventListener('focus', () => { if (cur) refreshOrbit(); });
+setInterval(() => { if (cur && !document.hidden && !$('orbitDlg').open) refreshOrbit(); }, 60000);
 function pick() {
   const saved = localStorage.getItem('sicode-task');
   const t = st.tasks.find(x => x.id === saved) || st.tasks[0];
@@ -965,6 +1131,7 @@ function mediaIcon(mime) {
   return mime && mime.startsWith('video/') ? '🎬' : mime && mime.startsWith('audio/') ? '🎵' : '🖼';
 }
 function addMediaFiles(files) {
+  if ($('attach').disabled) { if (files.length) alert('Orbit supports text and workspace files.'); return; }
   for (const f of files) {
     if (!f) continue;
     const ext = (f.name || '').split('.').pop().toLowerCase();
@@ -986,6 +1153,12 @@ async function send() {
   box.value = ''; grow(); pendingMedia = []; renderMediaPrev();
   const r = await api('/api/send', {task: cur, text, route, media});
   if (r.error) { box.value = text; pendingMedia = savedMedia; renderMediaPrev(); alert(r.error); }
+  const orbitMessage = r.orbit_message || r.beacon_message || r.muse_message;
+  if (orbitMessage) {
+    if (!$('orbitDlg').open) $('orbitDlg').showModal();
+    await refreshOrbit();
+    $('orbitStatus').textContent = orbitMessage;
+  }
 }
 function grow() { const t = $('text'); t.style.height = 'auto'; t.style.height = Math.min(220, t.scrollHeight) + 'px'; }
 
@@ -1045,6 +1218,7 @@ $('restart').onclick = async () => {
 };
 $('text').addEventListener('input', grow);
 async function pasteClipboardMedia() {
+  if ($('attach').disabled) return;
   const r = await api('/api/clipboard-media', {task: cur || ''});
   if (r.items && r.items.length) {
     for (const it of r.items) pendingMedia.push(it);
@@ -1082,7 +1256,11 @@ function loadSimFrame(url) {
 function setMainTab(tab) {
   simTab = tab;
   localStorage.setItem('sicode-maintab', tab);
-  for (const b of $('maintabs').children) b.classList.toggle('on', b.dataset.tab === tab);
+  for (const b of $('maintabs').children) {
+    const selected = b.dataset.tab === tab;
+    b.classList.toggle('on', selected);
+    b.setAttribute('aria-pressed', String(selected));
+  }
   $('worksplit').className = tab === 'chat' ? '' : tab;
   if (tab !== 'chat' && cur && (!$('simframe').getAttribute('src') || $('simframe').getAttribute('src') === 'about:blank')) {
     refreshSimStatus(true);

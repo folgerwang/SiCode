@@ -18,6 +18,7 @@ import sys
 import time
 
 from . import __version__, planners, sysinfo
+from . import orbit
 from .tools import MEDIA_EXTS, TOOLS, Workspace, clip, read_clipboard_media
 from .worker import (DEFAULT_EXE, DEFAULT_MODEL, DIRECT_PROMPT, WORKER_PROMPT, Engine, local_models, parse_reply,
                      run_task)
@@ -44,6 +45,7 @@ HELP = f"""{BOLD}Requests{OFF}
   a line ending in \\ continues on the next line; Ctrl+C stops the current reply
 {BOLD}Commands{OFF}
   /help            this text
+  /orbit [on|off]   project goals and follow-ups, local model only
   /clear           start new conversations (local and Claude)
   /compact         replace the local conversation by its summary, to free context
   /context         models, context use, tokens spent, memory, mode
@@ -333,6 +335,7 @@ class App:
         else:
             self.cloud_ratio = ratios.get(os.path.realpath(self.ws.root), 10)
         self.pending_media = []
+        self.orbit_mode = getattr(a, "orbit", False)
         self.planner = a.planner if a.planner != "auto" else cfg.get("planner") or \
             planners.pick_primary_planner(self.enabled_planners, self._effective_usage(), have_credentials())
         self.planner_chat = None  # the cloud CLI conversation, when [c] goes through an account login
@@ -779,6 +782,15 @@ class App:
             rest = text
         media_items = list(self.pending_media)
         self.pending_media.clear()
+        capture = orbit.capture_request(rest)
+        if (self.orbit_mode or capture is not None) and media_items:
+            print(orbit.TEXT_ONLY)
+            return
+        if capture is not None:
+            self.command("/orbit " + capture)
+            return
+        if self.orbit_mode:
+            tag = "[l]"
         if media_items and tag == "[l]":
             tag = "[h]"
             print(f"{DIM}Media attached: routing to multimodal Cloud AI.{OFF}")
@@ -792,10 +804,13 @@ class App:
                 self.close()
                 self.local_open = False
                 print(f"{DIM}Cloud 100%: unloaded local model to free RAM and VRAM.{OFF}")
+            request = self.attach(rest, media_items)
             if tag in ("[c]", "[h]"):
-                self.claude_turn(self.attach(rest, media_items), solo=tag == "[c]", media_items=media_items)
+                self.claude_turn(request, solo=tag == "[c]", media_items=media_items)
             else:
-                self.local_turn(self.attach(rest, media_items), prompt)
+                if self.orbit_mode:
+                    request = orbit.ProjectMemory(self.ws.root).with_context(request)
+                self.local_turn(request, prompt)
         finally:
             if self.ws.backups:
                 self.undo.append((rest.splitlines()[0][:60], self.ws.backups))
@@ -811,6 +826,25 @@ class App:
             return False
         if name == "/help":
             print(HELP)
+        elif name in ("/orbit", "/beacon", "/muse"):
+            memory = orbit.ProjectMemory(self.ws.root)
+            try:
+                if arg in ("on", "off"):
+                    if self.orbit_mode and arg == "off":
+                        self.local_open, self.summary = False, ""
+                    self.orbit_mode = arg == "on"
+                    print("Orbit is local only." if self.orbit_mode else "Orbit off. Normal routing restored.")
+                elif arg.startswith("run "):
+                    goal = memory.goal(arg[4:].strip())
+                    self.orbit_mode = True
+                    self.turn("[l] " + goal)
+                else:
+                    print(memory.command(arg))
+                    if arg.partition(" ")[0] in ("goal", "remember"):
+                        self.orbit_mode = True
+                        print("Orbit is local only. Use /orbit off to restore normal routing.")
+            except (OSError, ValueError) as exc:
+                print(str(exc))
         elif name == "/clear":
             self.messages.clear()
             self.planner_chat = None
@@ -988,7 +1022,8 @@ class App:
             import msvcrt
             lines = []
             while True:
-                prompt_str = f"\n{GREEN}>{OFF} " if not lines else f"{DIM}.{OFF} "
+                label = "Orbit · local >" if self.orbit_mode else ">"
+                prompt_str = f"\n{GREEN}{label}{OFF} " if not lines else f"{DIM}.{OFF} "
                 sys.stdout.write(prompt_str)
                 sys.stdout.flush()
                 buf = []
@@ -1037,7 +1072,8 @@ class App:
                 return "\n".join(lines).strip()
         lines = []
         while True:
-            line = input(f"\n{GREEN}>{OFF} " if not lines else f"{DIM}.{OFF} ")
+            label = "Orbit · local >" if self.orbit_mode else ">"
+            line = input(f"\n{GREEN}{label}{OFF} " if not lines else f"{DIM}.{OFF} ")
             if line.endswith("\\"):
                 lines.append(line[:-1])
                 continue
@@ -1047,10 +1083,14 @@ class App:
     def repl(self):
         notes = f"project notes {self.instructions_name}" if self.instructions_name else "no project notes (/init)"
         who = f"Claude {self.a.model}" if self.planner == "api" else planners.PLANNERS[self.planner]
-        print(f"{BOLD}SiCode{OFF} {__version__}  requests run on the local model; [m] mix, [c] cloud: {who}\n"
+        routing = "Orbit · local only" if self.orbit_mode else f"[l] local, [m] mix, [c] cloud: {who}"
+        print(f"{BOLD}SiCode{OFF} {__version__}  {routing}\n"
               f"{DIM}workspace {self.ws.root}\nmode {self.mode}: {MODES[self.mode]}; {notes}\n"
               f"/help lists the commands{OFF}")
-        if self.planner == "api" and not have_credentials():  # an account login needs no key
+        saved = orbit.ProjectMemory(self.ws.root).describe()
+        if saved:
+            print(saved)
+        if not self.orbit_mode and self.planner == "api" and not have_credentials():
             ask_for_key()
         while True:
             try:
@@ -1105,6 +1145,8 @@ def main():
                     help="who plans [c] requests: the Claude API key, or an account login through a local CLI "
                          "(default: auto-selected by remaining usage and task)")
     ap.add_argument("--cloud", type=int, default=None, help="cloud AI share %% for this session (0=local, 100=cloud only)")
+    ap.add_argument("--orbit", action="store_true", help="start the terminal in local-only Orbit mode")
+    ap.add_argument("--beacon", "--muse", dest="orbit", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--web", action="store_true", help="open SiCode as a page in the browser instead of the terminal")
     ap.add_argument("--port", type=int, default=8765, help="port of the --web page (default 8765; 0 picks a free one)")
     ap.add_argument("--no-browser", action="store_true", help="with --web: print the address, do not open it")
@@ -1114,6 +1156,8 @@ def main():
                     help="check GitHub for a newer SiCode release and install it")
     ap.add_argument("--version", action="version", version="sicode " + __version__)
     a = ap.parse_args()
+    if a.orbit and a.web:
+        ap.error("Use the Orbit button in the browser to enable local-only mode for a task.")
     if a.update:
         from . import updater
         info = updater.check_update()
