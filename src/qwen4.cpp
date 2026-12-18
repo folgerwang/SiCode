@@ -1,8 +1,24 @@
 #include "qwen4.h"
+#include "threadpool.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <stdexcept>
+#include <thread>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 int q4_draft_token(const float* logits, int vocab) {
     const int best = (int)(std::max_element(logits, logits + vocab) - logits);
@@ -249,6 +265,8 @@ void Q4Weights::load(const Gguf& g, const Q4Config& c) {
         ple_table.cols = c.ple_dim;
         ple_table.rows = 0;  // too many rows for an int; index with row()
         ple_table.row_bytes = (size_t)(c.ple_dim / gtype_block(t.type)) * gtype_block_bytes(t.type);
+        ple_file_path = t.file_path;
+        ple_file_offset = t.file_offset;
     }
 }
 
@@ -288,4 +306,251 @@ void q4_ple_embed(const Q4Config& c, const Q4Weights& w, const int* toks, int p,
             gq::dequant_row(w.ple_table.type, w.ple_table.row((int64_t)row), c.ple_dim, out + (size_t)h * c.ple_dim);
         }
     }
+}
+
+namespace {
+inline uint64_t ple_mix_hash(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+}  // namespace
+
+struct Q4PleReader::Impl {
+    static constexpr size_t CACHE_SIZE = 262144;  // 262K hot PLE rows (~22.5 MB for 90 B rows)
+    static constexpr size_t CACHE_MASK = CACHE_SIZE - 1;
+
+    struct Miss {
+        uint64_t row;
+        uint32_t t;
+        uint32_t h;
+    };
+    struct Group {
+        uint64_t row;
+        uint32_t first;
+        uint32_t count;
+    };
+
+    size_t row_bytes = 0;
+    uint64_t file_offset = 0;
+    uint64_t file_size = 0;
+    std::vector<uint64_t> cache_tag;
+    std::vector<uint8_t> cache_data;
+    std::vector<Miss> misses;
+    std::vector<Group> groups;
+    std::vector<uint8_t> unique_raw;
+
+#ifdef _WIN32
+    std::vector<HANDLE> handles;
+#endif
+    std::thread async_thread;
+    bool async_busy = false;
+
+    void wait() {
+        if (async_thread.joinable()) async_thread.join();
+        async_busy = false;
+    }
+
+#ifdef _WIN32
+    void run(const Q4Config& c, const Q4Weights& w, const int* toks, int pos0, int n, float* out_base, ThreadPool* pool) {
+        const int nh = c.ple_heads();
+        const size_t rb = row_bytes;
+        misses.clear();
+        misses.reserve((size_t)n * nh);
+
+        for (int t = 0; t < n; t++) {
+            const int p = pos0 + t;
+            float* row_out = out_base + (size_t)t * c.hidden;
+            uint64_t mixed = (uint64_t)toks[p] * c.ple_mult[0];
+            bool cut = false;
+            for (int g = 2; g <= c.ple_ngram; g++) {
+                const int s = g - 1;
+                cut = cut || p - s < 0 || toks[p - s] == c.ple_eos;
+                mixed ^= (uint64_t)(cut ? c.ple_eos : toks[p - s]) * c.ple_mult[s];
+                for (int k = 0; k < c.ple_per_gram; k++) {
+                    const int h = (g - 2) * c.ple_per_gram + k;
+                    const uint64_t row = mixed % c.ple_sizes[h] + c.ple_offsets[h];
+                    const size_t cslot = (size_t)(ple_mix_hash(row) & CACHE_MASK);
+                    if (cache_tag[cslot] == row + 1) {
+                        gq::dequant_row(w.ple_table.type, cache_data.data() + cslot * rb, c.ple_dim,
+                                        row_out + (size_t)h * c.ple_dim);
+                        continue;
+                    }
+                    misses.push_back({row, (uint32_t)t, (uint32_t)h});
+                }
+            }
+        }
+        if (misses.empty()) return;
+
+        // Sort by row index to deduplicate repeated n-grams within the batch and keep file reads localized.
+        std::sort(misses.begin(), misses.end(), [](const Miss& a, const Miss& b) {
+            return a.row < b.row;
+        });
+        groups.clear();
+        groups.reserve(misses.size());
+        for (size_t i = 0; i < misses.size();) {
+            const uint64_t row = misses[i].row;
+            size_t j = i + 1;
+            while (j < misses.size() && misses[j].row == row) j++;
+            groups.push_back({row, (uint32_t)i, (uint32_t)(j - i)});
+            i = j;
+        }
+
+        const size_t n_groups = groups.size();
+        unique_raw.resize(n_groups * rb);
+        const size_t grain = n_groups >= 1024 ? 32 : 1;
+        std::atomic<size_t> cursor{0};
+
+        auto worker = [&](int wid) {
+            HANDLE h = handles[(size_t)wid];
+            for (;;) {
+                const size_t g0 = cursor.fetch_add(grain, std::memory_order_relaxed);
+                if (g0 >= n_groups) break;
+                const size_t g1 = std::min(g0 + grain, n_groups);
+                for (size_t gi = g0; gi < g1; gi++) {
+                    const Group& grp = groups[gi];
+                    uint8_t* raw = unique_raw.data() + gi * rb;
+                    const uint64_t off = file_offset + grp.row * (uint64_t)rb;
+                    DWORD nb = 0;
+                    BOOL ok = FALSE;
+                    if (off + rb <= file_size) {
+                        OVERLAPPED ov{};
+                        ov.Offset = (DWORD)(off & 0xffffffffull);
+                        ov.OffsetHigh = (DWORD)(off >> 32);
+                        ok = ReadFile(h, raw, (DWORD)rb, &nb, &ov);
+                    }
+                    if (!ok || nb != (DWORD)rb)
+                        std::memcpy(raw, w.ple_table.row((int64_t)grp.row), rb);
+                    for (uint32_t k = 0; k < grp.count; k++) {
+                        const Miss& m = misses[grp.first + k];
+                        gq::dequant_row(w.ple_table.type, raw, c.ple_dim,
+                                        out_base + (size_t)m.t * c.hidden + (size_t)m.h * c.ple_dim);
+                    }
+                }
+            }
+        };
+
+        if (pool) {
+            const int nt = (int)std::min<size_t>({handles.size(), (size_t)pool->size(), n_groups});
+            pool->parallel_for(nt, [&](int64_t tb, int64_t te) {
+                for (int64_t wid = tb; wid < te; wid++) worker((int)wid);
+            }, 1);
+        } else {
+            const int nt = (int)std::min<size_t>({handles.size(), (size_t)24, n_groups});
+            std::vector<std::thread> helpers;
+            helpers.reserve((size_t)std::max(0, nt - 1));
+            for (int wid = 1; wid < nt; wid++) helpers.emplace_back(worker, wid);
+            worker(0);
+            for (auto& th : helpers) th.join();
+        }
+
+        // Populate the hot-row cache on one thread (collision-free, deterministic).
+        for (size_t gi = 0; gi < n_groups; gi++) {
+            const uint64_t row = groups[gi].row;
+            const size_t cslot = (size_t)(ple_mix_hash(row) & CACHE_MASK);
+            cache_tag[cslot] = row + 1;
+            std::memcpy(cache_data.data() + cslot * rb, unique_raw.data() + gi * rb, rb);
+        }
+    }
+#endif
+
+    ~Impl() {
+        wait();
+#ifdef _WIN32
+        for (HANDLE h : handles)
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+#endif
+    }
+};
+
+Q4PleReader::Q4PleReader() = default;
+Q4PleReader::~Q4PleReader() = default;
+
+void Q4PleReader::init(const Q4Config& c, const Q4Weights& w, int threads) {
+    cfg_ = &c;
+    w_ = &w;
+    direct_ok_ = false;
+    impl_.reset();
+    if (!w.ple_table.data || w.ple_table.row_bytes == 0) return;
+
+    const char* ev = std::getenv("QW_PLE_DIRECT");
+    if (ev && std::atoi(ev) == 0) return;
+
+#ifdef _WIN32
+    if (w.ple_file_path.empty()) return;
+    // Only use parallel random-access file I/O for large tables (>= 64 MiB); tiny test fixtures stay in mmap.
+    uint64_t max_row = 0;
+    for (int h = 0; h < c.ple_heads(); h++) max_row = std::max(max_row, c.ple_offsets[h] + c.ple_sizes[h]);
+    if (max_row * (uint64_t)w.ple_table.row_bytes < (64ull << 20)) return;
+
+    auto imp = std::make_unique<Impl>();
+    imp->row_bytes = w.ple_table.row_bytes;
+    imp->file_offset = w.ple_file_offset;
+
+    const int hw = (int)std::thread::hardware_concurrency();
+    const int n_handles = std::clamp(std::max(threads, hw > 0 ? std::min(hw, 24) : threads), 1, 32);
+    const std::filesystem::path fpath(w.ple_file_path);
+    imp->handles.reserve((size_t)n_handles);
+    for (int i = 0; i < n_handles; i++) {
+        HANDLE h = CreateFileW(fpath.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+        imp->handles.push_back(h);
+    }
+
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(imp->handles[0], &li) || li.QuadPart <= 0) return;
+    imp->file_size = (uint64_t)li.QuadPart;
+
+    imp->cache_tag.assign(Impl::CACHE_SIZE, 0);
+    imp->cache_data.resize(Impl::CACHE_SIZE * imp->row_bytes);
+    impl_ = std::move(imp);
+    direct_ok_ = true;
+    if (std::getenv("QW_PROFILE"))
+        std::fprintf(stderr, "[ple] parallel random-access I/O enabled (%d handles, row=%zu B, cache=%zu rows = %.1f MB)\n",
+                     n_handles, w.ple_table.row_bytes, Impl::CACHE_SIZE,
+                     (double)(Impl::CACHE_SIZE * w.ple_table.row_bytes) / 1048576.0);
+#else
+    (void)threads;
+#endif
+}
+
+void Q4PleReader::embed_batch(ThreadPool& pool, const int* toks, int pos0, int n, float* out_base) {
+    wait_async();
+    if (!cfg_ || !w_ || !w_->ple_table.data || n <= 0) return;
+    const Q4Config& c = *cfg_;
+    const Q4Weights& w = *w_;
+    if (!direct_ok_ || !impl_) {
+        pool.parallel_for(n, [&](int64_t b, int64_t e) {
+            for (int64_t t = b; t < e; t++) q4_ple_embed(c, w, toks, pos0 + (int)t, out_base + (size_t)t * c.hidden);
+        }, 1);
+        return;
+    }
+#ifdef _WIN32
+    impl_->run(c, w, toks, pos0, n, out_base, &pool);
+#endif
+}
+
+void Q4PleReader::start_async(const int* toks, int pos0, int n, float* out_base) {
+    wait_async();
+    if (!cfg_ || !w_ || !w_->ple_table.data || n <= 0 || !direct_ok_ || !impl_) return;
+#ifdef _WIN32
+    impl_->async_busy = true;
+    impl_->async_thread = std::thread([this, toks, pos0, n, out_base] {
+        impl_->run(*cfg_, *w_, toks, pos0, n, out_base, nullptr);
+    });
+#else
+    (void)toks; (void)pos0; (void)out_base;
+#endif
+}
+
+void Q4PleReader::wait_async() {
+    if (impl_) impl_->wait();
+}
+
+bool Q4PleReader::async_active() const {
+    return impl_ && impl_->async_busy;
 }

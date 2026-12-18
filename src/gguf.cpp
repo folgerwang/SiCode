@@ -215,6 +215,8 @@ void Gguf::add_file(const std::string& path) {
         if (base + in.off + in.t.nbytes > mf.size())
             throw std::runtime_error("gguf: tensor " + in.name + " exceeds file " + path + " (incomplete download?)");
         in.t.data = mf.data() + base + in.off;
+        in.t.file_path = path;
+        in.t.file_offset = base + in.off;
         tensors_[in.name] = std::move(in.t);
     }
 }

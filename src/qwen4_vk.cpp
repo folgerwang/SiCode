@@ -189,17 +189,21 @@ public:
             throw std::runtime_error("model dimensions not supported by the Vulkan shaders");
         // These defaults were measured on the 4090.
         if (std::strcmp(gpu_.device_name(), "NVIDIA GeForce RTX 4090") == 0) {
-            direct_dense_ = true;
+            prompt_fuse_ = true;
             tune_prompt_cache_ = c.hidden == 2560 && c.n_layers == 48 && c.n_experts == 512;
             if (!std::getenv("QW_GPU_SELECT")) gpu_select_ = true;
             if (!std::getenv("QW_DRAFT_VOCAB")) draft_vocab_ = 65536;
         }
         if (std::strcmp(gpu_.device_name(), "NVIDIA GeForce RTX 5090") == 0) {
             direct_dense_ = true;
+            prompt_fuse_ = true;
             tune_5090_prompt_ = true;
             pack_routes_ = true;
         }
         if (const char* ev = std::getenv("QW_MMQ_PACK")) pack_routes_ = std::atoi(ev) != 0;
+        if (const char* ev = std::getenv("QW_DIRECT_DENSE")) direct_dense_ = std::atoi(ev) != 0;
+        if (const char* ev = std::getenv("QW_PROMPT_FUSE")) prompt_fuse_ = std::atoi(ev) != 0;
+        if (const char* ev = std::getenv("QW_HC_DOWN_PACK")) hc_down_pack_ = std::atoi(ev) != 0;
         // tokens the MTP head drafts per pass; with them a pass is draft_ + 1 tokens, one matvec chunk at most
         use_dp4a_ = gpu_.dp4a() && std::getenv("QW_DP4A") != nullptr;
         mtp_steps_ = w.has_mtp ? std::clamp(opt.draft, 0, NT - 1) : 0;
@@ -216,6 +220,7 @@ public:
         }
         upload_weights();
         alloc_state();
+        if (ple_hist_) ple_reader_.init(c_, w_, cpu_.size());
         setup_experts();
         if (const char* ev = std::getenv("QW_STREAM_MIN")) stream_min_ = std::max(0, std::atoi(ev));  // 0 = off
         if (const char* ev = std::getenv("QW_STREAM_CHUNK")) stream_chunk_ = std::max(1, std::min(NMAX, std::atoi(ev)));
@@ -268,6 +273,7 @@ public:
     }
 
     ~Qwen4Vulkan() override {
+        ple_reader_.wait_async();
         if (filling_) fills_landed();  // the repack thread writes into the staging buffer
         if (stream_thread_.joinable()) { stream_synced(INT_MAX); stream_thread_.join(); }
         std::fprintf(stderr, "[vulkan] expert lookups: %llu on the GPU (cached), %llu on the CPU; %llu cache fills\n",
@@ -334,6 +340,9 @@ public:
     }
 
     void reset() override {
+        ple_reader_.wait_async();
+        ple_prefetched_pos_ = -1;
+        ple_prefetched_n_ = 0;
         pos_ = 0;
         prefer_window_reuse_ = false;
         if (paged_kv_) kv_reset_all();
@@ -406,12 +415,14 @@ public:
             ensure_kv(kv_needed);
         }
         const auto pt_after_kv = phase_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (ple_hist_ && n >= stream_min_)
+            for (int i = 0; i < n; i++) toks_[pos_ + i] = tokens[i];
         double pt_prep_s = 0, pt_chunk_s = 0, pt_mtp_s = 0;
         for (int done = 0; done < n;) {
             const int rem = n - done, p0 = pos_;
             bool stream = stream_min_ > 0 && rem >= stream_min_;
-            // With zero-allocation cache leasing, run prompts up to lease_cap_ in one streamed pass.
-            const int auto_chunk = lease_cap_ >= 16384 ? std::min(NMAX, lease_cap_) : (rem <= 12288 ? rem : 8192);
+            // With zero-allocation cache leasing, run prompts up to lease_cap_ (down to 12K on 24 GB GPUs).
+            const int auto_chunk = lease_cap_ >= 12288 ? std::min(NMAX, lease_cap_) : (rem <= 12288 ? rem : 8192);
             const int limit = stream_chunk_ ? stream_chunk_ : auto_chunk;
             int m = std::min(stream ? limit : NSMALL, rem);
             const auto pt0 = phase_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -427,10 +438,22 @@ public:
                 if (!stream) m = std::min(NSMALL, rem);
                 else if (cap < m) m = stream_batch(rem, cap);
             }
+            int next_ple_n = 0;
+            if (stream && ple_hist_ && ple_reader_.direct() && ple_layer_ >= 0 && done + m < n) {
+                const int next_rem = n - (done + m);
+                if (next_rem >= stream_min_) {
+                    int nm = std::min(limit, next_rem);
+                    if (c_.moe_inter % 64 && c_.top_k > 0)
+                        nm = std::min(nm, (65535 - c_.n_experts) * NT / c_.top_k);
+                    nm = stream_batch(next_rem, nm);
+                    if (nm <= host_cap_ && nm <= acts_cap_) next_ple_n = nm;
+                }
+            }
             const auto pt1 = phase_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (stream && std::getenv("QW_PROFILE"))
                 std::fprintf(stderr, "[vulkan] streamed prompt chunk: %d tokens at position %d\n", m, p0);
-            forward_chunk(tokens + done, m, done + m == n ? logits : nullptr, false, stream, done + m == n ? winner : nullptr);
+            forward_chunk(tokens + done, m, done + m == n ? logits : nullptr, false, stream,
+                          done + m == n ? winner : nullptr, next_ple_n);
             const auto pt2 = phase_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (draft_) {  // keep the draft block's KV cache in step
                 for (int o = 0; o < m; o += NSMALL)
@@ -588,6 +611,11 @@ private:
     ThreadPool cpu_;
     Ptr mmq_codes_, mmq_meta_;
     bool pack_routes_ = false;
+    bool prompt_fuse_ = false;
+    bool hc_down_pack_ = true;
+    Q4PleReader ple_reader_;
+    int ple_layer_ = -1;
+    int ple_prefetched_pos_ = -1, ple_prefetched_n_ = 0;
     bool sparse_prompt_ = !std::getenv("QW_SPARSE_PROMPT") || std::atoi(std::getenv("QW_SPARSE_PROMPT")) != 0;
     bool project_qsa_ = std::getenv("QW_PROJECT_QSA") && std::atoi(std::getenv("QW_PROJECT_QSA")) != 0;
     QsaIndexer qsa_;
@@ -923,6 +951,9 @@ private:
         const int n_lin = (int)std::count(c_.is_full_attn.begin(), c_.is_full_attn.end(), false);
         const int n_full = (int)L_.size() - n_lin;  // includes the draft block
         ple_hist_ = c_.ple_ngram > 0 ? (c_.ple_kernel - 1) * c_.ple_ngram : 0;
+        ple_layer_ = -1;
+        for (int l = 0; l < c_.n_layers; l++)
+            if (c_.is_ple[l]) { ple_layer_ = l; break; }
         int max_blocks = 1;
         for (size_t l = 0; l < L_.size(); l++)
             if (w_.layers[l].compress > 0) max_blocks = std::max(max_blocks, max_ctx_ / w_.layers[l].compress + 1);
@@ -1037,6 +1068,9 @@ private:
     // fails, the previous set is still valid and the caller can try a smaller chunk.
     bool reserve_prompt_host(int cap) {
         if (cap <= host_cap_) return true;
+        ple_reader_.wait_async();
+        ple_prefetched_pos_ = -1;
+        ple_prefetched_n_ = 0;
         const VkDeviceSize n = cap, h = c_.hidden, ne = n * c_.top_k;
         const VkDeviceSize toks = align256(ne * sizeof(ExpertEntry)), comb = align256(toks + ne * 4);
         const size_t layers = std::count_if(qsa_slot_.begin(), qsa_slot_.end(), [](int slot) { return slot >= 0; });
@@ -1099,16 +1133,9 @@ private:
         inj_cur_ = inj_;
         xn_ = act(n * H);
         mix_ = act(n * H);
-        sact_ = act(n * c_.shared_inter);
-        sy_ = act(n * H);
-        sgate_ = act(n);
         act_ = act(n * TK * c_.moe_inter);
         ey_ = act(n * TK * H);
         cy16_ = bytes((VkDeviceSize)sm * TK * H * 2);
-        rlogits_ = act(n * c_.n_experts);
-        selw_ = act(n * TK);
-        comb_ = bytes((VkDeviceSize)n * TK * 4);
-        sel_ = bytes((VkDeviceSize)n * TK * 4);
         if (draft_) {
             mx_ = act(sm * HC);
             mh_ = act(sm * HC);
@@ -1138,24 +1165,40 @@ private:
         vb_ = act(n * c_.n_kv_heads * c_.head_dim);
         qo_ = act(n * c_.n_heads * c_.head_dim);
         att_ = act(n * c_.n_heads * c_.head_dim);
-        part_ = act(std::max<size_t>(ATT_PART_MAX, n) * c_.n_heads * (c_.head_dim + 2));
+        // attention_result slices untiled batches into at most ATT_PART_MAX rows per dispatch.
+        part_ = act((size_t)ATT_PART_MAX * c_.n_heads * (c_.head_dim + 2));
         end = std::max(end, off);
         off = scratch;
         if (ple_hist_) {
             pkey_ = act(n * HC);
             pval_ = act(n * H);
-            pgated_ = act(n * HC);
-            ppad_ = act((n + ple_hist_) * HC);
+            // q4_ple_gate finishes reading key before barrier() and writing gated per (token, stream).
+            pgated_ = pkey_;
+            if (cap > NSMALL) ppad_ = act((n + ple_hist_) * HC);
         }
+        end = std::max(end, off);
+        off = scratch;
+        // During MoE the HC, DeltaNet, attention and PLE temporaries are idle.
+        sact_ = act(n * c_.shared_inter);
+        sy_ = act(n * H);
+        sgate_ = act(n);
+        rlogits_ = act(n * c_.n_experts);
+        selw_ = act(n * TK);
+        comb_ = bytes((VkDeviceSize)n * TK * 4);
+        sel_ = bytes((VkDeviceSize)n * TK * 4);
         if (gpu_.coop_i8()) {
-            end = std::max(end, off);
-            off = scratch;
-            // During MoE the attention, DeltaNet and PLE temporaries are idle.
             const size_t values = n * std::max(H, TK * c_.moe_inter);
             mmq_codes_ = bytes(values);
             mmq_meta_ = bytes(values / 32 * 2 * sizeof(float));
         }
-        return std::max(end, off);
+        end = std::max(end, off);
+        if (ple_hist_ && cap <= NSMALL) {
+            // Keep ppad_ disjoint from all scratch stages so speculative accept(keep < n) can roll ple_state_ back.
+            off = end;
+            ppad_ = act((n + ple_hist_) * HC);
+            end = off;
+        }
+        return end;
     }
     // Keep the old mappings until the larger set fits. A failed probe can retry a smaller chunk.
     // (Re)allocates the activations; nothing may be recorded or running, and their contents are lost. The
@@ -2022,6 +2065,8 @@ private:
                              "%d CPU threads compute the rest from RAM\n",
                      n_slots, slot_bytes / 1073741824.0, 100.0 * n_slots / n_keys(), n_keys(), total / 1073741824.0, cpu_.size());
         if (std::getenv("QW_PROFILE")) {  // the shapes behind the per-shader times of QW_GPU_PROFILE
+            std::fprintf(stderr, "[vulkan] lease_cap=%d region=%.2f GB max_buf=%.2f GB\n",
+                         lease_cap_, region / 1073741824.0, gpu_.max_buffer_size() / 1073741824.0);
             auto sh = [](const char* name, const GM& m) {
                 std::fprintf(stderr, " %s %dx%d %s", name, m.rows, m.cols, m.q8 ? "q8" : m.q6k ? "q6k" : "f32");
             };
@@ -2187,7 +2232,7 @@ private:
         const int H = c_.hidden, HC = c_.hc_dim();
         const Ptr inj_in = inj_cur_, inj_out = inj_cur_.addr() == inj_.addr() ? inj2_ : inj_;
         // Fuse combine + norm + injection logits in one dispatch (q4_hc_step), avoiding the separate hc_inject DRAM pass.
-        const bool fuse = hc_fuse_ && (n < GEMM_MIN || (tune_5090_prompt_ && all_inject_f32_ && n <= 65535)) &&
+        const bool fuse = hc_fuse_ && (n < GEMM_MIN || (prompt_fuse_ && all_inject_f32_ && n <= 65535)) &&
                           !use_dp4a_ && c_.hc <= 4 && H <= 4096 && !(h.has_inject && h.inject.q8);
         if (fuse) {
             PcHcStep ps{x, h.norm.addr(), xnorm_.addr(), h.has_inject ? h.inject.w.addr() : 0, inj_out.addr(),
@@ -2195,7 +2240,8 @@ private:
             gpu_.dispatch("q4_hc_step", ps, n, c_.hc);
             gpu_.barrier();
             if (h.has_inject) { inj_cur_ = inj_out; inj_parts_ = true; }
-            prompt_projection(h.down, xnorm_.addr(), lo_.addr(), n, "hc_down", 0, 1.0f / c_.hc);
+            if (hc_down_pack_) prompt_projection(h.down, xnorm_.addr(), lo_.addr(), n, "hc_down", 0, 1.0f / c_.hc);
+            else mat(h.down, xnorm_.addr(), lo_.addr(), n, HC, 1, 1.0f / c_.hc, "hc_down");
             gpu_.barrier();
             qx_valid_ = false;
             if (!prompt_hc_up_mix(h.up, lo_.addr(), xnorm_.addr(), xn_.addr(), n)) {
@@ -2219,7 +2265,8 @@ private:
             gpu_.dispatch("q4_hc_norm", pn, n, c_.hc);
         }
         gpu_.barrier();
-        prompt_projection(h.down, xnorm_.addr(), lo_.addr(), n, "hc_down", 0, 1.0f / c_.hc);
+        if (hc_down_pack_) prompt_projection(h.down, xnorm_.addr(), lo_.addr(), n, "hc_down", 0, 1.0f / c_.hc);
+        else mat(h.down, xnorm_.addr(), lo_.addr(), n, HC, 1, 1.0f / c_.hc, "hc_down");
         if (h.has_inject) {
             mat(h.inject, xnorm_.addr(), inj_out.addr(), n, HC, 0, 0, "hc_inject");
             inj_cur_ = inj_out;
@@ -2266,11 +2313,12 @@ private:
     bool prompt_mat(const GM& m, uint64_t x, uint64_t y, int n, const char* label, bool packed = false,
                     VkDeviceSize input_offset = 0, float silu_scale = 0) {
         // Reuse the expert buffers. Attention can reserve a prefix for live block IDs.
+        const VkDeviceSize act_bytes = (VkDeviceSize)acts_cap_ * c_.top_k * c_.moe_inter * 4;
         const uint64_t wbytes = (uint64_t)m.rows * m.cols * 2;
         const uint64_t xbytes = (uint64_t)((n + 15) / 16 * 16) * m.cols * 2;
         if (m.q6k || !gpu_.coop() || n < 512 || m.rows % 16 || m.cols % 32 ||
             wbytes > (uint64_t)acts_cap_ * c_.top_k * c_.hidden * 4 ||
-            xbytes + input_offset > (uint64_t)acts_cap_ * c_.top_k * c_.moe_inter * 4) {
+            xbytes + input_offset > (uint64_t)act_bytes) {
             mat(m, x, y, n, m.cols, silu_scale != 0, silu_scale, label);
             return false;
         }
@@ -2293,18 +2341,19 @@ private:
 
     void prompt_projection(const GM& m, uint64_t x, uint64_t y, int n, const char* label,
                            VkDeviceSize input_offset = 0, float silu_scale = 0) {
-        if (tune_5090_prompt_) prompt_mat(m, x, y, n, label, false, input_offset, silu_scale);
+        if (prompt_fuse_) prompt_mat(m, x, y, n, label, false, input_offset, silu_scale);
         else mat(m, x, y, n, m.cols, silu_scale != 0, silu_scale, label);
     }
 
     bool prompt_hc_up_mix(const GM& m, uint64_t lo, uint64_t xnorm, uint64_t out, int n) {
         const int H = c_.hidden;
+        if (c_.hc != 4 || H % 32 != 0 || m.rows != 4 * H || m.cols % 32 != 0) return false;
+        const VkDeviceSize act_bytes = (VkDeviceSize)acts_cap_ * c_.top_k * c_.moe_inter * 4;
         const uint64_t wbytes = (uint64_t)m.rows * m.cols * 2;
         const uint64_t xbytes = (uint64_t)((n + 15) / 16 * 16) * m.cols * 2;
-        if (!tune_5090_prompt_ || !direct_dense_ || c_.hc != 4 || H % 32 != 0 || m.rows != 4 * H ||
-            m.q6k || !gpu_.coop() || n < 512 || m.cols % 32 != 0 ||
+        if (!prompt_fuse_ || m.q6k || !gpu_.coop() || n < 512 ||
             wbytes > (uint64_t)acts_cap_ * c_.top_k * c_.hidden * 4 ||
-            xbytes > (uint64_t)acts_cap_ * c_.top_k * c_.moe_inter * 4)
+            xbytes > (uint64_t)act_bytes)
             return false;
         if (out == qx_x_) qx_valid_ = false;
         struct Pack { uint64_t src, scales, dst; uint32_t rows, cols, stride; };
@@ -2318,7 +2367,7 @@ private:
                       groups(cols, 64), groups(tokens, 16));
         gpu_.barrier();
         struct ProductMix { uint64_t w, x, y, xnorm; uint32_t rows, cols, n; float silu_scale; };
-        gpu_.dispatch("dense_coop_hc_up_mix",
+        gpu_.dispatch(direct_dense_ && n >= 2048 ? "dense_coop_hc_up_mix_direct" : "dense_coop_hc_up_mix",
                       ProductMix{ey_.addr(), act_.addr(), out, xnorm, rows, cols, tokens, 0.0f},
                       groups(rows, 128), groups(tokens, 128), 1, "hc_up_mix");
         return true;
@@ -2378,10 +2427,10 @@ private:
         const int H = c_.hidden;
         bool packed = false;
         if (!kv_only) {
-            if (tune_5090_prompt_) packed = prompt_mat(g.q, xn_.addr(), qg_.addr(), n, "attn_q", false, id_bytes);
+            if (prompt_fuse_) packed = prompt_mat(g.q, xn_.addr(), qg_.addr(), n, "attn_q", false, id_bytes);
             else mat(g.q, xn_.addr(), qg_.addr(), n, H, 0, 0, "attn_q");
         }
-        if (tune_5090_prompt_) {
+        if (prompt_fuse_) {
             packed = prompt_mat(g.k, xn_.addr(), kb_.addr(), n, "attn_k", packed, id_bytes);
             prompt_mat(g.v, xn_.addr(), vb_.addr(), n, "attn_v", packed, id_bytes);
         } else {
@@ -2481,7 +2530,7 @@ private:
                            (uint64_t)n * padded_blocks <= cap * c_.top_k * H &&
                            (uint64_t)groups(n, 16) * 16 * 512 <= cap * AD &&
                            ((uint64_t)n + pos / cr) * c_.idx_dim * 4 <= qsa_layer_stride_;
-            const bool projected = (selected_ids || project_qsa_ || qsa_all_idx_k_) && select && n >= GEMM_MIN &&
+            const bool projected = (selected_ids || project_qsa_ || qsa_all_idx_k_) && select &&
                                    g.idx_q.rows != 0 && g.idx_k.rows != 0;
             const bool project_k_only = !projected && !select && n >= GEMM_MIN && g.idx_k.rows != 0;
             const size_t key_count = (size_t)n * c_.idx_dim;
@@ -2499,6 +2548,7 @@ private:
             } else {
                 gpu_.copy(xn_.b, xn_.off, hqsa_, ho, (VkDeviceSize)n * H * 4);
             }
+            bool kv_pinned_early = false;
             if (selected_ids) {
                 select_prompt_blocks(l, n, pos, ho + key_count * 4);
                 deferred.push_back({l, true});
@@ -2509,8 +2559,26 @@ private:
                 auto ta1 = std::chrono::steady_clock::now();
                 t_qwait_ += std::chrono::duration<double>(ta1 - ta0).count();
                 gpu_.begin();
-                qkv_started = !paged_kv_ && (projected || n >= 128);
+                bool kv_all_resident = !paged_kv_;
+                if (paged_kv_ && !expand) {
+                    const KvLayer& L = kv_layers_[s];
+                    const int total_blks = (pos + n + L.blk_size - 1) / L.blk_size;
+                    if (total_blks <= L.vram_blks) {
+                        kv_all_resident = true;
+                        const int b0 = pos / L.blk_size;
+                        for (int b = 0; b < b0; b++) {
+                            if ((L.blk_to_ent[b] & KV_HOST_BIT) != 0) { kv_all_resident = false; break; }
+                        }
+                    }
+                }
+                qkv_started = kv_all_resident && (projected || n >= 128);
                 if (qkv_started) {
+                    if (paged_kv_) {
+                        const KvLayer& L = kv_layers_[s];
+                        kv_pin_write(s, pos, n);
+                        kv_flush_table(s, (pos + n + L.blk_size - 1) / L.blk_size);
+                        kv_pinned_early = true;
+                    }
                     // These projections and KV writes do not read the attention mask.
                     attention_qkv(g, s, n, pos, kv, false);
                     gpu_.submit_chain();
@@ -2535,6 +2603,33 @@ private:
             } else {
                 deferred.push_back({l, project_k_only});
             }
+            if (paged_kv_ && kv_pinned_early) {
+                // Every prior block is already resident in VRAM; update hit stats without touching kv_tbl_.
+                KvLayer& L = kv_layers_[s];
+                const int complete = (pos + n) / cr;
+                const int words = std::min(mask_words_, (complete + 31) / 32);
+                const int pin_b0 = pos / L.blk_size;
+                int last_page = -1;
+                for (int w = 0; w < words; w++) {
+                    uint32_t bits = 0;
+                    for (int t = 0; t < n; t++) bits |= qsa_mask_[(size_t)t * mask_words_ + w];
+                    while (bits) {
+                        const int bit = std::countr_zero(bits);
+                        bits &= bits - 1;
+                        const int qblk = w * 32 + bit;
+                        if (qblk >= complete) continue;
+                        const int pb0 = (qblk * cr) / L.blk_size;
+                        const int pb1 = ((qblk + 1) * cr - 1) / L.blk_size;
+                        for (int pb = pb0; pb <= pb1; pb++) {
+                            if (pb == last_page || pb >= pin_b0) continue;
+                            last_page = pb;
+                            const uint32_t ent = L.blk_to_ent[pb];
+                            if ((ent & KV_HOST_BIT) == 0) { L.slot_last[ent] = ++L.clock; kv_page_hits_++; }
+                        }
+                    }
+                }
+            }
+            if (kv_pinned_early) goto after_paged_kv;
         }
         if (paged_kv_) {
             const KvLayer& L = kv_layers_[s];
@@ -2574,6 +2669,7 @@ private:
                 kv_flush_table(s, (pos + n + L.blk_size - 1) / L.blk_size);
             }
         }
+        after_paged_kv:
         if (!qkv_started) {
             const VkDeviceSize id_bytes = selected_ids ? align256((VkDeviceSize)n * qsa_.top_blocks(l) * sizeof(uint32_t)) : 0;
             attention_qkv(g, s, n, pos, kv, kv_only, id_bytes);
@@ -2652,41 +2748,47 @@ private:
             n -= tiled;
             if (!n) return;
         }
-        const VkDeviceSize offset = (VkDeviceSize)tiled * c_.n_heads * c_.head_dim * 4;
-        // split-K over keys: many splits when few tokens (decode), few when the batch is already wide
-        const int maxlen = pos + n;
-        int splits = n <= NT ? (maxlen + 255) / 256 : (maxlen + 1023) / 1024;
-        splits = std::max(1, std::min(splits, std::min(64, ATT_PART_MAX / n)));
-        const int chunk = (maxlen + splits - 1) / splits;
-        if (read_pages) {
-            const KvLayer& L = kv_layers_[s];
-            if (compress) {
-                PcAttnQsaPaged pa{qo_.addr() + offset, keys, values, part_.addr(),
-                                  (uint32_t)pos, (uint32_t)c_.n_heads, (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits,
-                                  scale, hmask_->addr + (VkDeviceSize)tiled * mask_words_ * 4, (uint32_t)compress,
-                                  (uint32_t)mask_words_, hkcache_->addr + L.host_off, hvcache_->addr + L.host_off,
-                                  kv_tbl_->addr + L.tbl_off, (uint32_t)L.blk_size};
-                gpu_.dispatch(kv_kernels_.masked, pa, n, c_.n_heads, splits);
+        for (int off_t = 0; off_t < n; off_t += ATT_PART_MAX) {
+            const int m = std::min(ATT_PART_MAX, n - off_t);
+            const int pos_t = pos + off_t;
+            const VkDeviceSize offset = (VkDeviceSize)(tiled + off_t) * c_.n_heads * c_.head_dim * 4;
+            const VkDeviceSize mask_off = (VkDeviceSize)(tiled + off_t) * mask_words_ * 4;
+            // split-K over keys: many splits when few tokens (decode), few when the batch is already wide
+            const int maxlen = pos_t + m;
+            int splits = m <= NT ? (maxlen + 255) / 256 : (maxlen + 1023) / 1024;
+            splits = std::max(1, std::min(splits, std::min(64, ATT_PART_MAX / m)));
+            const int chunk = (maxlen + splits - 1) / splits;
+            if (read_pages) {
+                const KvLayer& L = kv_layers_[s];
+                if (compress) {
+                    PcAttnQsaPaged pa{qo_.addr() + offset, keys, values, part_.addr(),
+                                      (uint32_t)pos_t, (uint32_t)c_.n_heads, (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits,
+                                      scale, hmask_->addr + mask_off, (uint32_t)compress,
+                                      (uint32_t)mask_words_, hkcache_->addr + L.host_off, hvcache_->addr + L.host_off,
+                                      kv_tbl_->addr + L.tbl_off, (uint32_t)L.blk_size};
+                    gpu_.dispatch(kv_kernels_.masked, pa, m, c_.n_heads, splits);
+                } else {
+                    PcAttnPaged pa{qo_.addr() + offset, keys, values, part_.addr(),
+                                   (uint32_t)pos_t, (uint32_t)c_.n_heads, (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits,
+                                   scale, hkcache_->addr + L.host_off, hvcache_->addr + L.host_off, kv_tbl_->addr + L.tbl_off,
+                                   (uint32_t)L.blk_size};
+                    gpu_.dispatch(kv_kernels_.dense, pa, m, c_.n_heads, splits);
+                }
+            } else if (compress) {
+                PcAttnQsa pa{qo_.addr() + offset, keys, values, part_.addr(), (uint32_t)pos_t, (uint32_t)c_.n_heads,
+                             (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits, scale, hmask_->addr + mask_off,
+                             (uint32_t)compress, (uint32_t)mask_words_};
+                gpu_.dispatch(contiguous_i8_ ? "attention_qsa_kv8" : "attention_qsa_kv16", pa, m, c_.n_heads, splits);
             } else {
-                PcAttnPaged pa{qo_.addr() + offset, keys, values, part_.addr(),
-                               (uint32_t)pos, (uint32_t)c_.n_heads, (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits,
-                               scale, hkcache_->addr + L.host_off, hvcache_->addr + L.host_off, kv_tbl_->addr + L.tbl_off,
-                               (uint32_t)L.blk_size};
-                gpu_.dispatch(kv_kernels_.dense, pa, n, c_.n_heads, splits);
+                PcAttn pa{qo_.addr() + offset, keys, values, part_.addr(), (uint32_t)pos_t, (uint32_t)c_.n_heads,
+                          (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits, scale};
+                gpu_.dispatch(contiguous_i8_ ? "attention_kv8" : "attention_kv16", pa, m, c_.n_heads, splits);
             }
-        } else if (compress) {
-            PcAttnQsa pa{qo_.addr() + offset, keys, values, part_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads,
-                         (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits, scale, hmask_->addr + (VkDeviceSize)tiled * mask_words_ * 4,
-                         (uint32_t)compress, (uint32_t)mask_words_};
-            gpu_.dispatch(contiguous_i8_ ? "attention_qsa_kv8" : "attention_qsa_kv16", pa, n, c_.n_heads, splits);
-        } else {
-            PcAttn pa{qo_.addr() + offset, keys, values, part_.addr(), (uint32_t)pos, (uint32_t)c_.n_heads,
-                      (uint32_t)c_.n_kv_heads, (uint32_t)chunk, (uint32_t)splits, scale};
-            gpu_.dispatch(contiguous_i8_ ? "attention_kv8" : "attention_kv16", pa, n, c_.n_heads, splits);
+            gpu_.barrier();
+            PcAttnCombine pc{part_.addr(), qg_.addr() + 2 * offset, att_.addr() + offset, (uint32_t)c_.n_heads, (uint32_t)splits};
+            gpu_.dispatch("attn_combine", pc, m, c_.n_heads);
+            if (off_t + m < n) gpu_.barrier();
         }
-        gpu_.barrier();
-        PcAttnCombine pc{part_.addr(), qg_.addr() + 2 * offset, att_.addr() + offset, (uint32_t)c_.n_heads, (uint32_t)splits};
-        gpu_.dispatch("attn_combine", pc, n, c_.n_heads);
     }
 
     // In the packed path, ey_ holds the quantized, expert-ordered gate input. The gate
@@ -2925,6 +3027,7 @@ private:
         if (packed) gpu_.copy(htab_, htab_comb_, comb_.b, comb_.off, (VkDeviceSize)n * TK * 4);
         if (!xcopies_.empty()) {
             for (const XCopy& c : xcopies_) gpu_.copy(xarena_[l], (VkDeviceSize)c.e * g.slot_size, c.dst, c.doff, g.slot_size);
+            gpu_.mark(st ? "prompt_demand_upload" : "decode_expert_upload");
         }
         mat(g.sgate, xn_.addr(), sgate_.addr(), n, H, 0, 0, "shared_gate");
         mat_swiglu(g.sh_gate, g.sh_up, xn_.addr(), sact_.addr(), n);
@@ -2933,7 +3036,7 @@ private:
         prompt_projection(g.sh_down, sact_.addr(), sy_.addr(), n, "shared_down");
         if (packed || !xcopies_.empty()) {
             gpu_.barrier();
-            if (!xcopies_.empty()) gpu_.mark(st ? "prompt_demand_upload" : "decode_expert_upload");
+            if (!xcopies_.empty()) gpu_.mark(st ? "prompt_demand_sync" : "decode_expert_sync");
             else gpu_.mark("route_table_upload");
         } else if (ne) {
             gpu_.compute_barrier();
@@ -3063,7 +3166,8 @@ private:
         arena_fill_ = false;
     }
 
-    void forward_chunk(const int* tokens, int n, float* logits, bool spec, bool stream = false, int* winners = nullptr) {
+    void forward_chunk(const int* tokens, int n, float* logits, bool spec, bool stream = false, int* winners = nullptr,
+                       int next_ple_n = 0) {
         using Clock = std::chrono::steady_clock;
         const bool timed = window_timing_ && n <= NT;
         const auto start = timed ? Clock::now() : Clock::time_point{};
@@ -3082,15 +3186,32 @@ private:
             std::fwrite(tokens, 4, (size_t)n, trace_);
         }
         auto te0 = std::chrono::steady_clock::now();
+        const bool direct_ple = ple_hist_ && ple_reader_.direct();
+        const bool ple_hit = direct_ple && ple_prefetched_pos_ == pos_ && ple_prefetched_n_ == n;
+        const bool ple_async = direct_ple && !ple_hit && stream && ple_layer_ > 0;
+        if (!ple_hit && ple_reader_.async_active()) {
+            ple_reader_.wait_async();
+            ple_prefetched_pos_ = -1;
+            ple_prefetched_n_ = 0;
+        }
+        if (ple_hit) {
+            ple_prefetched_pos_ = -1;
+            ple_prefetched_n_ = 0;
+        }
         cpu_.parallel_for(n, [&](int64_t b, int64_t e) {
             for (int64_t t = b; t < e; t++) {
                 float* x = hx + (size_t)t * embedding_stride;
                 gq::dequant_row(w_.embed.type, w_.embed.row(tokens[t]), H, x);
                 if (!broadcast)
                     for (int s = 1; s < c_.hc; s++) std::memcpy(x + (size_t)s * H, x, H * sizeof(float));
-                if (ple_hist_) q4_ple_embed(c_, w_, toks_.data(), pos_ + (int)t, (float*)hemb_->map + (size_t)t * H);
+                if (ple_hist_ && !direct_ple)
+                    q4_ple_embed(c_, w_, toks_.data(), pos_ + (int)t, (float*)hemb_->map + (size_t)t * H);
             }
-        }, 4);
+        }, 1);
+        if (direct_ple && !ple_hit) {
+            if (ple_async) ple_reader_.start_async(toks_.data(), pos_, n, (float*)hemb_->map);
+            else ple_reader_.embed_batch(cpu_, toks_.data(), pos_, n, (float*)hemb_->map);
+        }
         t_emb_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count();
         if (use_pred_) {  // learn from the previous pass and rescore the experts
             auto tq0 = std::chrono::steady_clock::now();
@@ -3172,12 +3293,27 @@ private:
         } else {
             gpu_.copy(hx_, 0, x_.b, x_.off, (VkDeviceSize)n * HC * 4);
         }
-        if (ple_hist_) gpu_.copy(hemb_, 0, emb_.b, emb_.off, (VkDeviceSize)n * H * 4);
+        if (ple_hist_ && !ple_async && !ple_hit)
+            gpu_.copy(hemb_, 0, emb_.b, emb_.off, (VkDeviceSize)n * H * 4);
         gpu_.barrier();
         std::vector<QsaUpdate> deferred;
         for (int l = 0; l < c_.n_layers; l++) {
             const GLayer& g = L_[l];
-            if (w_.layers[l].ple) ple(l, n);
+            if (w_.layers[l].ple) {
+                if (ple_async || ple_hit) {
+                    auto tw0 = std::chrono::steady_clock::now();
+                    ple_reader_.wait_async();
+                    t_emb_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+                    gpu_.copy(hemb_, 0, emb_.b, emb_.off, (VkDeviceSize)n * H * 4);
+                    gpu_.barrier();
+                }
+                ple(l, n);
+            } else if (next_ple_n > 0 && l == ple_layer_ + 1) {
+                // Layer ple_layer_'s moe() already ran submit_wait(), so hemb_ has finished copying to VRAM.
+                ple_prefetched_pos_ = pos_ + n;
+                ple_prefetched_n_ = next_ple_n;
+                ple_reader_.start_async(toks_.data(), pos_ + n, next_ple_n, (float*)hemb_->map);
+            }
             hc_mix(g.hc_attn, x_.addr(), n);
             if (w_.layers[l].full_attn) attention(l, n, pos_, deferred);
             else deltanet(l, n, spec && n > 1);

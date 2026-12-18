@@ -22,6 +22,8 @@ struct GTensor {
     std::vector<int64_t> dims;  // ggml order: dims[0] is the contiguous (row) dimension
     const uint8_t* data = nullptr;
     size_t nbytes = 0;
+    std::string file_path;
+    uint64_t file_offset = 0;
 };
 
 // One metadata value. Arrays of numbers land in `nums`, arrays of strings in `strs`.

@@ -1,5 +1,4 @@
-// One subgroup packs a 16 x 16 tile. Matrix fragments can then be loaded
-// contiguously from device memory by all the prompt's output tiles.
+// Four subgroups pack four 16 x 16 tiles (16 rows x 64 cols) with coalesced reads and writes.
 #version 460
 #include "common.glsl"
 #include "q4_codec.glsl"
@@ -9,12 +8,14 @@ layout(push_constant) uniform PC {
     uint64_t src, scales, dst;
     uint rows, cols, stride;
 } pc;
+shared uvec4 tmp[128];
 void main() {
-    uint kt = gl_GlobalInvocationID.x / 32u, lane = gl_LocalInvocationID.x % 32u;
-    if (kt >= pc.cols / 16u) return;
-    uint row = gl_WorkGroupID.y * 16u + lane / 2u, col = kt * 16u + lane % 2u * 8u;
+    uint tid = gl_LocalInvocationID.x;
+    uint r = tid >> 3u, c8 = tid & 7u;
+    uint row = gl_WorkGroupID.y * 16u + r;
+    uint col = gl_WorkGroupID.x * 64u + c8 * 8u;
     vec4 a = vec4(0), b = vec4(0);
-    if (row < pc.rows) {
+    if (row < pc.rows && col < pc.cols) {
 #ifdef C_Q8
         decode8(pc.src, pc.scales, pc.cols, row, col / 8u, a, b);
 #else
@@ -22,7 +23,13 @@ void main() {
         a = F4(pc.src).v[i]; b = F4(pc.src).v[i + 1u];
 #endif
     }
-    uint tile = gl_WorkGroupID.y * (pc.cols / 16u) + kt;
-    Packed(pc.dst).v[tile * 32u + lane] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw),
-                                                 packHalf2x16(b.xy), packHalf2x16(b.zw));
+    uint subKt = c8 >> 1u, dstLane = r * 2u + (c8 & 1u);
+    tmp[subKt * 32u + dstLane] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw),
+                                       packHalf2x16(b.xy), packHalf2x16(b.zw));
+    barrier();
+    uint kt = gl_WorkGroupID.x * 4u + (tid >> 5u);
+    if (kt < pc.cols / 16u) {
+        uint tile = gl_WorkGroupID.y * (pc.cols / 16u) + kt;
+        Packed(pc.dst).v[tile * 32u + (tid & 31u)] = tmp[tid];
+    }
 }

@@ -85,6 +85,8 @@ struct Q4Layer {
 struct Q4Weights {
     gq::GMat embed, output;
     gq::GMat ple_table;  // [rows, ple_dim]
+    std::string ple_file_path;
+    uint64_t ple_file_offset = 0;
     Q4Hc hc_head;
     std::vector<Q4Layer> layers;  // the trunk; with an MTP draft head its block is layers[n_layers]
     // MTP draft head (optional): one more full-attention block that predicts the token after next from the
@@ -103,6 +105,33 @@ struct Q4Weights {
 // PLE embedding of position p: the rows of the n-gram table picked by hashing toks[p] with its predecessors
 // (an EOS or the sequence start cuts the window), concatenated over the heads into out[hidden].
 void q4_ple_embed(const Q4Config& c, const Q4Weights& w, const int* toks, int p, float* out);
+
+class ThreadPool;
+
+// Batched parallel random-access PLE reader with a hot-row RAM cache and per-batch deduplication.
+// On Windows, uses per-thread FILE_FLAG_RANDOM_ACCESS handles (avoiding both synchronous mmap page faults and
+// the NTFS FILE_FLAG_NO_BUFFERING serialization trap on concurrently mapped GGUF shards).
+class Q4PleReader {
+public:
+    Q4PleReader();
+    ~Q4PleReader();
+    Q4PleReader(const Q4PleReader&) = delete;
+    Q4PleReader& operator=(const Q4PleReader&) = delete;
+
+    void init(const Q4Config& c, const Q4Weights& w, int threads = 16);
+    void embed_batch(ThreadPool& pool, const int* toks, int pos0, int n, float* out_base);
+    void start_async(const int* toks, int pos0, int n, float* out_base);
+    void wait_async();
+    bool async_active() const;
+    bool direct() const { return direct_ok_; }
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    const Q4Config* cfg_ = nullptr;
+    const Q4Weights* w_ = nullptr;
+    bool direct_ok_ = false;
+};
 
 std::unique_ptr<Backend> make_qwen4_cpu_backend(const Q4Config& cfg, const Q4Weights& w, int max_ctx, int threads);
 std::unique_ptr<Backend> make_qwen4_vulkan_backend(const Q4Config& cfg, const Q4Weights& w, int max_ctx, const VulkanOptions& opt);
