@@ -204,6 +204,11 @@ public:
         if (const char* ev = std::getenv("QW_DIRECT_DENSE")) direct_dense_ = std::atoi(ev) != 0;
         if (const char* ev = std::getenv("QW_PROMPT_FUSE")) prompt_fuse_ = std::atoi(ev) != 0;
         if (const char* ev = std::getenv("QW_HC_DOWN_PACK")) hc_down_pack_ = std::atoi(ev) != 0;
+        dense_i8_ = gpu_.coop_i8() ? 2 : 0;
+        if (const char* ev = std::getenv("QW_DENSE_I8")) dense_i8_ = std::atoi(ev);
+        if (const char* ev = std::getenv("QW_DENSE_I8_MIN")) dense_i8_min_ = std::max(512, std::atoi(ev));
+        if (const char* ev = std::getenv("QW_DENSE_I8_F32")) dense_i8_f32_ = std::atoi(ev) != 0;
+        if (!gpu_.coop_i8()) dense_i8_ = 0;
         // tokens the MTP head drafts per pass; with them a pass is draft_ + 1 tokens, one matvec chunk at most
         use_dp4a_ = gpu_.dp4a() && std::getenv("QW_DP4A") != nullptr;
         mtp_steps_ = w.has_mtp ? std::clamp(opt.draft, 0, NT - 1) : 0;
@@ -408,6 +413,24 @@ public:
         const bool long_first_prompt = tune_prompt_cache_ && pos_ == 0 && n >= STREAM_MIN;
         const bool phase_trace = std::getenv("QW_PHASE_TRACE") && std::atoi(std::getenv("QW_PHASE_TRACE")) != 0 && n >= STREAM_MIN;
         const auto pt_start = phase_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        // Start Chunk-0 PLE random-access I/O immediately so it overlaps ensure_kv, stream_prepare, w_.embed, and Layer 0.
+        if (ple_hist_ && n >= stream_min_) {
+            for (int i = 0; i < n; i++) toks_[pos_ + i] = tokens[i];
+            if (ple_reader_.direct() && ple_layer_ > 0 && stream_min_ > 0 &&
+                !(ple_prefetched_pos_ == pos_ && ple_prefetched_n_ > 0)) {
+                const int auto_chunk = lease_cap_ >= 12288 ? std::min(NMAX, lease_cap_) : (n <= 12288 ? n : 8192);
+                const int limit = stream_chunk_ ? stream_chunk_ : auto_chunk;
+                int m0 = std::min(limit, n);
+                if (c_.moe_inter % 64 && c_.top_k > 0)
+                    m0 = std::min(m0, (65535 - c_.n_experts) * NT / c_.top_k);
+                m0 = stream_batch(n, m0);
+                if (m0 > 0 && m0 <= host_cap_) {
+                    ple_prefetched_pos_ = pos_;
+                    ple_prefetched_n_ = m0;
+                    ple_reader_.start_async(toks_.data(), pos_, m0, (float*)hemb_->map);
+                }
+            }
+        }
         // Reserve the growing K/V cache before lending the remaining VRAM to a streamed prompt.
         const int kv_needed = pos_ + n + (draft_ && pos_ + n < max_ctx_);
         if (kv_needed > kv_cap_) {
@@ -415,8 +438,6 @@ public:
             ensure_kv(kv_needed);
         }
         const auto pt_after_kv = phase_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        if (ple_hist_ && n >= stream_min_)
-            for (int i = 0; i < n; i++) toks_[pos_ + i] = tokens[i];
         double pt_prep_s = 0, pt_chunk_s = 0, pt_mtp_s = 0;
         for (int done = 0; done < n;) {
             const int rem = n - done, p0 = pos_;
@@ -613,6 +634,9 @@ private:
     bool pack_routes_ = false;
     bool prompt_fuse_ = false;
     bool hc_down_pack_ = true;
+    int dense_i8_ = 0;
+    int dense_i8_min_ = 1024;
+    bool dense_i8_f32_ = false;
     Q4PleReader ple_reader_;
     int ple_layer_ = -1;
     int ple_prefetched_pos_ = -1, ple_prefetched_n_ = 0;
@@ -2235,22 +2259,55 @@ private:
         const bool fuse = hc_fuse_ && (n < GEMM_MIN || (prompt_fuse_ && all_inject_f32_ && n <= 65535)) &&
                           !use_dp4a_ && c_.hc <= 4 && H <= 4096 && !(h.has_inject && h.inject.q8);
         if (fuse) {
-            PcHcStep ps{x, h.norm.addr(), xnorm_.addr(), h.has_inject ? h.inject.w.addr() : 0, inj_out.addr(),
-                        combine ? inj_in.addr() : 0, mix_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
-            gpu_.dispatch("q4_hc_step", ps, n, c_.hc);
-            gpu_.barrier();
+            PackFmt packed_down = PackFmt::None;
+            const uint32_t n_aligned = (uint32_t)((n + 15) / 16 * 16);
+            const PackFmt down_fmt = select_dense_fmt(h.down, n);
+            bool fuse_pack_i8 = false;
+            if (hc_down_pack_ && prompt_fuse_ && down_fmt == PackFmt::I8_256 && !h.down.q6k &&
+                H % 256 == 0 && h.down.rows % 16 == 0 && h.down.cols == HC && n_aligned <= 65535) {
+                const VkDeviceSize act_bytes = (VkDeviceSize)acts_cap_ * c_.top_k * c_.moe_inter * 4;
+                const VkDeviceSize ey_bytes = (VkDeviceSize)acts_cap_ * c_.top_k * c_.hidden * 4;
+                const uint32_t ng = groups((uint32_t)HC, 256u);
+                const VkDeviceSize wbytes = align256((VkDeviceSize)h.down.rows * HC);
+                const VkDeviceSize swbytes = align256((VkDeviceSize)ng * h.down.rows * 4);
+                const VkDeviceSize xbytes = align256((VkDeviceSize)n_aligned * HC);
+                const VkDeviceSize sxbytes = align256((VkDeviceSize)ng * n_aligned * 4);
+                fuse_pack_i8 = (wbytes + swbytes <= ey_bytes && xbytes + sxbytes <= act_bytes);
+                if (fuse_pack_i8) {
+                    struct PcHcStepPackI8 {
+                        uint64_t a, b, c, winj, inj_out, inj_in, blk, pack_x, pack_sx;
+                        uint32_t dim, hc, n;
+                        float eps;
+                    };
+                    PcHcStepPackI8 ps{x, h.norm.addr(), xnorm_.addr(), h.has_inject ? h.inject.w.addr() : 0, inj_out.addr(),
+                                      combine ? inj_in.addr() : 0, mix_.addr(), act_.addr(), act_.addr() + xbytes,
+                                      (uint32_t)H, (uint32_t)c_.hc, (uint32_t)n, c_.rms_eps};
+                    gpu_.dispatch("q4_hc_step_pack_i8_kg256", ps, n_aligned, c_.hc, 1, "q4_hc_step");
+                    packed_down = PackFmt::I8_256;
+                }
+            }
+            if (!fuse_pack_i8) {
+                PcHcStep ps{x, h.norm.addr(), xnorm_.addr(), h.has_inject ? h.inject.w.addr() : 0, inj_out.addr(),
+                            combine ? inj_in.addr() : 0, mix_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
+                gpu_.dispatch("q4_hc_step", ps, n, c_.hc);
+            }
+            gpu_.compute_barrier();
             if (h.has_inject) { inj_cur_ = inj_out; inj_parts_ = true; }
-            if (hc_down_pack_) prompt_projection(h.down, xnorm_.addr(), lo_.addr(), n, "hc_down", 0, 1.0f / c_.hc);
-            else mat(h.down, xnorm_.addr(), lo_.addr(), n, HC, 1, 1.0f / c_.hc, "hc_down");
-            gpu_.barrier();
+            if (hc_down_pack_) {
+                if (prompt_fuse_) prompt_mat(h.down, xnorm_.addr(), lo_.addr(), n, "hc_down", packed_down, 0, 1.0f / c_.hc);
+                else mat(h.down, xnorm_.addr(), lo_.addr(), n, HC, 1, 1.0f / c_.hc, "hc_down");
+            } else {
+                mat(h.down, xnorm_.addr(), lo_.addr(), n, HC, 1, 1.0f / c_.hc, "hc_down");
+            }
+            gpu_.compute_barrier();
             qx_valid_ = false;
             if (!prompt_hc_up_mix(h.up, lo_.addr(), xnorm_.addr(), xn_.addr(), n)) {
                 prompt_projection(h.up, lo_.addr(), gate_.addr(), n, "hc_up");
-                gpu_.barrier();
+                gpu_.compute_barrier();
                 PcHc pm{xnorm_.addr(), gate_.addr(), xn_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
                 gpu_.dispatch("q4_hc_mix", pm, groups(H / 4, 256), n);
             }
-            gpu_.barrier();
+            gpu_.compute_barrier();
             qx_valid_ = false;
             return;
         }
@@ -2310,38 +2367,102 @@ private:
         gpu_.barrier();
     }
 
-    bool prompt_mat(const GM& m, uint64_t x, uint64_t y, int n, const char* label, bool packed = false,
-                    VkDeviceSize input_offset = 0, float silu_scale = 0) {
+    enum class PackFmt { None, F16, I8_0, I8_256 };
+
+    PackFmt select_dense_fmt(const GM& m, int n) const {
+        if (!dense_i8_ || !gpu_.coop_i8() || n < dense_i8_min_) return PackFmt::F16;
+        if (!m.q8 && !dense_i8_f32_) return PackFmt::F16;
+        if (dense_i8_ == 1) return PackFmt::I8_0;
+        if (dense_i8_ == 256) return PackFmt::I8_256;
+        if (dense_i8_ == 2) return m.cols <= 512 ? PackFmt::I8_0 : PackFmt::I8_256;
+        return PackFmt::I8_256;
+    }
+
+    static int i8_kgroup(PackFmt fmt) {
+        return fmt == PackFmt::I8_256 ? 256 : 0;
+    }
+
+    static void dispatch_pack_i8(Gpu& gpu, PackFmt fmt, bool is_q8, uint64_t src, uint64_t scales,
+                                 uint64_t dst, uint64_t dst_scales, uint32_t rows, uint32_t cols) {
+        struct PackI8 { uint64_t src, scales, dst, dst_scales; uint32_t rows, cols, stride; };
+        const int kg = i8_kgroup(fmt);
+        const char* p = kg == 0 ? (is_q8 ? "dense_tile_pack_i8_q8_kg0" : "dense_tile_pack_i8_f32_kg0")
+                                : (is_q8 ? "dense_tile_pack_i8_q8_kg256" : "dense_tile_pack_i8_f32_kg256");
+        const uint32_t gx = kg == 0 ? 1u : groups(cols, (uint32_t)kg);
+        gpu.dispatch(p, PackI8{src, scales, dst, dst_scales, rows, cols, cols}, gx, groups(rows, 16));
+    }
+
+    PackFmt prompt_mat(const GM& m, uint64_t x, uint64_t y, int n, const char* label, PackFmt packed = PackFmt::None,
+                       VkDeviceSize input_offset = 0, float silu_scale = 0, uint32_t extra_flags = 0) {
         // Reuse the expert buffers. Attention can reserve a prefix for live block IDs.
         const VkDeviceSize act_bytes = (VkDeviceSize)acts_cap_ * c_.top_k * c_.moe_inter * 4;
+        const VkDeviceSize ey_bytes = (VkDeviceSize)acts_cap_ * c_.top_k * c_.hidden * 4;
+        const PackFmt fmt = select_dense_fmt(m, n);
+        const uint32_t n_aligned = (uint32_t)((n + 15) / 16 * 16);
+        if (fmt != PackFmt::F16) {
+            const int kg = i8_kgroup(fmt);
+            const uint32_t ng = kg == 0 ? 1u : groups((uint32_t)m.cols, (uint32_t)kg);
+            const VkDeviceSize wbytes = align256((VkDeviceSize)m.rows * m.cols);
+            const VkDeviceSize swbytes = align256((VkDeviceSize)ng * m.rows * 4);
+            const VkDeviceSize xbytes = align256((VkDeviceSize)n_aligned * m.cols);
+            const VkDeviceSize sxbytes = align256((VkDeviceSize)ng * n_aligned * 4);
+            if (!m.q6k && n >= 512 && m.rows % 16 == 0 && m.cols % 32 == 0 &&
+                wbytes + swbytes <= ey_bytes && xbytes + sxbytes + input_offset <= act_bytes) {
+                if (y == qx_x_) qx_valid_ = false;
+                uint32_t rows = m.rows, cols = m.cols, tokens = n;
+                const uint64_t w_addr = ey_.addr(), sw_addr = w_addr + wbytes;
+                const uint64_t x_addr = act_.addr() + input_offset, sx_addr = x_addr + xbytes;
+                gpu_.compute_barrier();
+                dispatch_pack_i8(gpu_, fmt, m.q8, m.w.addr(), m.q8 ? m.s.addr() : 0, w_addr, sw_addr, rows, cols);
+                if (packed != fmt)
+                    dispatch_pack_i8(gpu_, fmt, false, x, 0, x_addr, sx_addr, tokens, cols);
+                gpu_.compute_barrier();
+                struct ProductI8 { uint64_t w, x, sw, sx, y; uint32_t rows, cols, n, flags; float silu_scale; };
+                const uint32_t flags = (silu_scale != 0.0f ? 1u : 0u) | extra_flags;
+                const char* gp = kg == 0 ? "dense_coop_tile_gemm_i8_kg0" : "dense_coop_tile_gemm_i8_kg256";
+                gpu_.dispatch(gp, ProductI8{w_addr, x_addr, sw_addr, sx_addr, y, rows, cols, tokens, flags, silu_scale},
+                              groups(rows, 128), groups(tokens, 128), 1, label);
+                return fmt;
+            }
+        }
         const uint64_t wbytes = (uint64_t)m.rows * m.cols * 2;
-        const uint64_t xbytes = (uint64_t)((n + 15) / 16 * 16) * m.cols * 2;
-        if (m.q6k || !gpu_.coop() || n < 512 || m.rows % 16 || m.cols % 32 ||
-            wbytes > (uint64_t)acts_cap_ * c_.top_k * c_.hidden * 4 ||
-            xbytes + input_offset > (uint64_t)act_bytes) {
+        const uint64_t xbytes = (uint64_t)n_aligned * m.cols * 2;
+        if (extra_flags != 0 || m.q6k || !gpu_.coop() || n < 512 || m.rows % 16 || m.cols % 32 ||
+            wbytes > (uint64_t)ey_bytes || xbytes + input_offset > (uint64_t)act_bytes) {
             mat(m, x, y, n, m.cols, silu_scale != 0, silu_scale, label);
-            return false;
+            return PackFmt::None;
         }
         if (y == qx_x_) qx_valid_ = false;
         struct Pack { uint64_t src, scales, dst; uint32_t rows, cols, stride; };
         uint32_t rows = m.rows, cols = m.cols, tokens = n;
-        gpu_.barrier();
+        gpu_.compute_barrier();
         gpu_.dispatch(m.q8 ? "dense_tile_pack_q8" : "dense_tile_pack_f32",
                       Pack{m.w.addr(), m.q8 ? m.s.addr() : 0, ey_.addr(), rows, cols, cols}, groups(cols, 64), groups(rows, 16));
         // QKV, Z, alpha and beta read the same normalized hidden state.
-        if (!packed)
+        if (packed != PackFmt::F16)
             gpu_.dispatch("dense_tile_pack_f32", Pack{x, 0, act_.addr() + input_offset, tokens, cols, cols}, groups(cols, 64), groups(tokens, 16));
-        gpu_.barrier();
+        gpu_.compute_barrier();
         struct Product { uint64_t w, x, y; uint32_t rows, cols, n; float silu_scale; };
         gpu_.dispatch(direct_dense_ && n >= 2048 ? "dense_coop_direct_gemm" : "dense_coop_tile_gemm",
                       Product{ey_.addr(), act_.addr() + input_offset, y, rows, cols, tokens, silu_scale},
                       groups(rows, 128), groups(tokens, 128), 1, label);
+        return PackFmt::F16;
+    }
+
+    bool prompt_mat_swiglu(const GM& g, const GM& u, uint64_t x, uint64_t y, int n) {
+        if (!prompt_fuse_ || !dense_i8_ || !gpu_.coop_i8() || n < dense_i8_min_) return false;
+        const PackFmt fmt = select_dense_fmt(g, n);
+        if (fmt == PackFmt::F16 || select_dense_fmt(u, n) != fmt) return false;
+        if (g.rows != u.rows || g.cols != u.cols || g.rows % 16 || g.cols % 32 || g.q6k || u.q6k) return false;
+        PackFmt pf = prompt_mat(g, x, y, n, "shared_gate_proj", PackFmt::None, 0, 1.0f, 0);
+        if (pf != fmt) return false;
+        prompt_mat(u, x, y, n, "shared_up_proj", pf, 0, 0.0f, 2u);
         return true;
     }
 
     void prompt_projection(const GM& m, uint64_t x, uint64_t y, int n, const char* label,
                            VkDeviceSize input_offset = 0, float silu_scale = 0) {
-        if (prompt_fuse_) prompt_mat(m, x, y, n, label, false, input_offset, silu_scale);
+        if (prompt_fuse_) prompt_mat(m, x, y, n, label, PackFmt::None, input_offset, silu_scale);
         else mat(m, x, y, n, m.cols, silu_scale != 0, silu_scale, label);
     }
 
@@ -2349,23 +2470,48 @@ private:
         const int H = c_.hidden;
         if (c_.hc != 4 || H % 32 != 0 || m.rows != 4 * H || m.cols % 32 != 0) return false;
         const VkDeviceSize act_bytes = (VkDeviceSize)acts_cap_ * c_.top_k * c_.moe_inter * 4;
+        const VkDeviceSize ey_bytes = (VkDeviceSize)acts_cap_ * c_.top_k * c_.hidden * 4;
+        if (!prompt_fuse_ || m.q6k || !gpu_.coop() || n < 512) return false;
+        const uint32_t n_aligned = (uint32_t)((n + 15) / 16 * 16);
+        const PackFmt fmt = select_dense_fmt(m, n);
+        if (fmt != PackFmt::F16) {
+            const int kg = i8_kgroup(fmt);
+            const uint32_t ng = kg == 0 ? 1u : groups((uint32_t)m.cols, (uint32_t)kg);
+            const VkDeviceSize wbytes = align256((VkDeviceSize)m.rows * m.cols);
+            const VkDeviceSize swbytes = align256((VkDeviceSize)ng * m.rows * 4);
+            const VkDeviceSize xbytes = align256((VkDeviceSize)n_aligned * m.cols);
+            const VkDeviceSize sxbytes = align256((VkDeviceSize)ng * n_aligned * 4);
+            if (wbytes + swbytes <= ey_bytes && xbytes + sxbytes <= act_bytes) {
+                if (out == qx_x_) qx_valid_ = false;
+                uint32_t rows = m.rows, cols = m.cols, tokens = n;
+                const uint64_t w_addr = ey_.addr(), sw_addr = w_addr + wbytes;
+                const uint64_t x_addr = act_.addr(), sx_addr = x_addr + xbytes;
+                gpu_.compute_barrier();
+                dispatch_pack_i8(gpu_, fmt, m.q8, m.w.addr(), m.q8 ? m.s.addr() : 0, w_addr, sw_addr, rows, cols);
+                dispatch_pack_i8(gpu_, fmt, false, lo, 0, x_addr, sx_addr, tokens, cols);
+                gpu_.compute_barrier();
+                struct ProductMixI8 { uint64_t w, x, sw, sx, y, xnorm; uint32_t rows, cols, n, flags; float silu_scale; };
+                const char* gp = kg == 0 ? "dense_coop_hc_up_mix_i8_kg0" : "dense_coop_hc_up_mix_i8_kg256";
+                gpu_.dispatch(gp, ProductMixI8{w_addr, x_addr, sw_addr, sx_addr, out, xnorm, rows, cols, tokens, 0u, 0.0f},
+                              groups(rows, 128), groups(tokens, 128), 1, "hc_up_mix");
+                return true;
+            }
+        }
         const uint64_t wbytes = (uint64_t)m.rows * m.cols * 2;
-        const uint64_t xbytes = (uint64_t)((n + 15) / 16 * 16) * m.cols * 2;
-        if (!prompt_fuse_ || m.q6k || !gpu_.coop() || n < 512 ||
-            wbytes > (uint64_t)acts_cap_ * c_.top_k * c_.hidden * 4 ||
-            xbytes > (uint64_t)act_bytes)
+        const uint64_t xbytes = (uint64_t)n_aligned * m.cols * 2;
+        if (wbytes > (uint64_t)ey_bytes || xbytes > (uint64_t)act_bytes)
             return false;
         if (out == qx_x_) qx_valid_ = false;
         struct Pack { uint64_t src, scales, dst; uint32_t rows, cols, stride; };
         uint32_t rows = m.rows, cols = m.cols, tokens = n;
-        gpu_.barrier();
+        gpu_.compute_barrier();
         gpu_.dispatch(m.q8 ? "dense_tile_pack_q8" : "dense_tile_pack_f32",
                       Pack{m.w.addr(), m.q8 ? m.s.addr() : 0, ey_.addr(), rows, cols, cols},
                       groups(cols, 64), groups(rows, 16));
         gpu_.dispatch("dense_tile_pack_f32",
                       Pack{lo, 0, act_.addr(), tokens, cols, cols},
                       groups(cols, 64), groups(tokens, 16));
-        gpu_.barrier();
+        gpu_.compute_barrier();
         struct ProductMix { uint64_t w, x, y, xnorm; uint32_t rows, cols, n; float silu_scale; };
         gpu_.dispatch(direct_dense_ && n >= 2048 ? "dense_coop_hc_up_mix_direct" : "dense_coop_hc_up_mix",
                       ProductMix{ey_.addr(), act_.addr(), out, xnorm, rows, cols, tokens, 0.0f},
@@ -2377,7 +2523,7 @@ private:
     void deltanet(int l, int n, bool snap) {
         const GLayer& g = L_[l];
         const int s = slot_[l], H = c_.hidden;
-        bool packed = prompt_mat(g.qkv, xn_.addr(), qkv_.addr(), n, "dn_qkv");
+        PackFmt packed = prompt_mat(g.qkv, xn_.addr(), qkv_.addr(), n, "dn_qkv");
         packed = prompt_mat(g.z, xn_.addr(), z_.addr(), n, "dn_z", packed);
         if (n <= NT && !g.alpha.q8 && !g.beta.q8 && H >= 2048 && g.alpha.rows <= WIDE_ROWS &&
             g.alpha.rows == g.beta.rows && g.alpha.cols == H && g.beta.cols == H) {
@@ -2425,9 +2571,9 @@ private:
 
     void attention_qkv(const GLayer& g, int s, int n, int pos, VkDeviceSize kv, bool kv_only, VkDeviceSize id_bytes = 0) {
         const int H = c_.hidden;
-        bool packed = false;
+        PackFmt packed = PackFmt::None;
         if (!kv_only) {
-            if (prompt_fuse_) packed = prompt_mat(g.q, xn_.addr(), qg_.addr(), n, "attn_q", false, id_bytes);
+            if (prompt_fuse_) packed = prompt_mat(g.q, xn_.addr(), qg_.addr(), n, "attn_q", PackFmt::None, id_bytes);
             else mat(g.q, xn_.addr(), qg_.addr(), n, H, 0, 0, "attn_q");
         }
         if (prompt_fuse_) {
@@ -2480,7 +2626,7 @@ private:
         gpu_.barrier();
         struct Scores { uint64_t q, k, out; uint32_t pos, n, cr, stride; };
         gpu_.dispatch("qsa_coop_scores", Scores{qo_.addr(), act_.addr(), ey_.addr(), (uint32_t)pos, (uint32_t)n, cr, stride},
-                      stride / 16, groups(n, 16));
+                      groups(stride, 64), groups(n, 16));
         gpu_.barrier();
         struct Select { uint64_t scores, ids; uint32_t pos, cr, top, stride; };
         gpu_.dispatch("qsa_coop_select", Select{ey_.addr(), act_.addr(), (uint32_t)pos, cr, top, stride}, n);
@@ -2536,13 +2682,18 @@ private:
             const size_t key_count = (size_t)n * c_.idx_dim;
             const VkDeviceSize q_off = hqsa_query_off_ ? hqsa_query_off_ : ho + key_count * 4;
             if (projected) {
-                mat(g.idx_k, xn_.addr(), kb_.addr(), n, H, 0, 0, "indexer_k");
-                mat(g.idx_q, xn_.addr(), qg_.addr(), n, H, 0, 0, "indexer_q");
+                if (prompt_fuse_) {
+                    PackFmt ip = prompt_mat(g.idx_k, xn_.addr(), kb_.addr(), n, "indexer_k");
+                    prompt_mat(g.idx_q, xn_.addr(), qg_.addr(), n, "indexer_q", ip);
+                } else {
+                    mat(g.idx_k, xn_.addr(), kb_.addr(), n, H, 0, 0, "indexer_k");
+                    mat(g.idx_q, xn_.addr(), qg_.addr(), n, H, 0, 0, "indexer_q");
+                }
                 gpu_.barrier();
                 gpu_.copy(kb_.b, kb_.off, hqsa_, ho, key_count * 4);
                 if (!selected_ids) gpu_.copy(qg_.b, qg_.off, hqsa_, q_off, key_count * c_.idx_heads * 4);
             } else if (project_k_only) {
-                mat(g.idx_k, xn_.addr(), kb_.addr(), n, H, 0, 0, "indexer_k");
+                prompt_projection(g.idx_k, xn_.addr(), kb_.addr(), n, "indexer_k");
                 gpu_.barrier();
                 gpu_.copy(kb_.b, kb_.off, hqsa_, ho, key_count * 4);
             } else {
@@ -3030,7 +3181,8 @@ private:
             gpu_.mark(st ? "prompt_demand_upload" : "decode_expert_upload");
         }
         mat(g.sgate, xn_.addr(), sgate_.addr(), n, H, 0, 0, "shared_gate");
-        mat_swiglu(g.sh_gate, g.sh_up, xn_.addr(), sact_.addr(), n);
+        if (!prompt_mat_swiglu(g.sh_gate, g.sh_up, xn_.addr(), sact_.addr(), n))
+            mat_swiglu(g.sh_gate, g.sh_up, xn_.addr(), sact_.addr(), n);
         gpu_.compute_barrier();
         qx_valid_ = false;
         prompt_projection(g.sh_down, sact_.addr(), sy_.addr(), n, "shared_down");

@@ -4,10 +4,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #ifdef _WIN32
@@ -321,6 +324,7 @@ inline uint64_t ple_mix_hash(uint64_t x) {
 struct Q4PleReader::Impl {
     static constexpr size_t CACHE_SIZE = 262144;  // 262K hot PLE rows (~22.5 MB for 90 B rows)
     static constexpr size_t CACHE_MASK = CACHE_SIZE - 1;
+    static constexpr size_t N_BUCKETS = 32;
 
     struct Miss {
         uint64_t row;
@@ -329,6 +333,7 @@ struct Q4PleReader::Impl {
     };
     struct Group {
         uint64_t row;
+        uint32_t bucket;
         uint32_t first;
         uint32_t count;
     };
@@ -336,14 +341,72 @@ struct Q4PleReader::Impl {
     size_t row_bytes = 0;
     uint64_t file_offset = 0;
     uint64_t file_size = 0;
+    uint64_t max_row = 1;
     std::vector<uint64_t> cache_tag;
     std::vector<uint8_t> cache_data;
     std::vector<Miss> misses;
+    std::vector<std::vector<std::vector<Miss>>> local_buckets;  // [worker][bucket]
+    std::vector<std::vector<Miss>> bucket_misses;               // [bucket]
+    std::vector<std::vector<Group>> bucket_groups;              // [bucket]
     std::vector<Group> groups;
     std::vector<uint8_t> unique_raw;
 
 #ifdef _WIN32
     std::vector<HANDLE> handles;
+    // Persistent I/O worker pool (eliminates per-chunk OS thread creation overhead).
+    std::vector<std::thread> io_workers;
+    std::mutex job_mu;
+    std::condition_variable job_cv, done_cv;
+    std::function<void(int)> job_fn;
+    uint64_t job_epoch = 0;
+    int job_active = 0;
+    int job_remaining = 0;
+    bool job_stop = false;
+
+    void start_workers() {
+        const int nw = (int)handles.size();
+        io_workers.reserve((size_t)nw);
+        for (int wid = 0; wid < nw; wid++) {
+            io_workers.emplace_back([this, wid] {
+                uint64_t seen = 0;
+                for (;;) {
+                    std::function<void(int)> fn;
+                    {
+                        std::unique_lock<std::mutex> lk(job_mu);
+                        job_cv.wait(lk, [&] { return job_stop || job_epoch != seen; });
+                        if (job_stop) return;
+                        seen = job_epoch;
+                        if (wid < job_active) fn = job_fn;
+                    }
+                    if (fn) {
+                        fn(wid);
+                        std::lock_guard<std::mutex> lk(job_mu);
+                        if (--job_remaining == 0) done_cv.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    void dispatch_io(int nt, std::function<void(int)> fn) {
+        if (nt <= 0) return;
+        if (nt == 1 || io_workers.empty()) {
+            fn(0);
+            return;
+        }
+        nt = std::min(nt, (int)io_workers.size());
+        {
+            std::lock_guard<std::mutex> lk(job_mu);
+            job_fn = std::move(fn);
+            job_active = nt;
+            job_remaining = nt;
+            ++job_epoch;
+        }
+        job_cv.notify_all();
+        std::unique_lock<std::mutex> lk(job_mu);
+        done_cv.wait(lk, [&] { return job_remaining == 0; });
+        job_fn = nullptr;
+    }
 #endif
     std::thread async_thread;
     bool async_busy = false;
@@ -355,55 +418,170 @@ struct Q4PleReader::Impl {
 
 #ifdef _WIN32
     void run(const Q4Config& c, const Q4Weights& w, const int* toks, int pos0, int n, float* out_base, ThreadPool* pool) {
+        (void)pool;
         const int nh = c.ple_heads();
         const size_t rb = row_bytes;
-        misses.clear();
-        misses.reserve((size_t)n * nh);
+        const int nw = (int)handles.size();
 
-        for (int t = 0; t < n; t++) {
-            const int p = pos0 + t;
-            float* row_out = out_base + (size_t)t * c.hidden;
-            uint64_t mixed = (uint64_t)toks[p] * c.ple_mult[0];
-            bool cut = false;
-            for (int g = 2; g <= c.ple_ngram; g++) {
-                const int s = g - 1;
-                cut = cut || p - s < 0 || toks[p - s] == c.ple_eos;
-                mixed ^= (uint64_t)(cut ? c.ple_eos : toks[p - s]) * c.ple_mult[s];
-                for (int k = 0; k < c.ple_per_gram; k++) {
-                    const int h = (g - 2) * c.ple_per_gram + k;
-                    const uint64_t row = mixed % c.ple_sizes[h] + c.ple_offsets[h];
-                    const size_t cslot = (size_t)(ple_mix_hash(row) & CACHE_MASK);
-                    if (cache_tag[cslot] == row + 1) {
-                        gq::dequant_row(w.ple_table.type, cache_data.data() + cslot * rb, c.ple_dim,
-                                        row_out + (size_t)h * c.ple_dim);
-                        continue;
+        if (n < 256 || nw <= 1) {
+            misses.clear();
+            misses.reserve((size_t)n * nh);
+            for (int t = 0; t < n; t++) {
+                const int p = pos0 + t;
+                float* row_out = out_base + (size_t)t * c.hidden;
+                uint64_t mixed = (uint64_t)toks[p] * c.ple_mult[0];
+                bool cut = false;
+                for (int g = 2; g <= c.ple_ngram; g++) {
+                    const int s = g - 1;
+                    cut = cut || p - s < 0 || toks[p - s] == c.ple_eos;
+                    mixed ^= (uint64_t)(cut ? c.ple_eos : toks[p - s]) * c.ple_mult[s];
+                    for (int k = 0; k < c.ple_per_gram; k++) {
+                        const int h = (g - 2) * c.ple_per_gram + k;
+                        const uint64_t row = mixed % c.ple_sizes[h] + c.ple_offsets[h];
+                        const size_t cslot = (size_t)(ple_mix_hash(row) & CACHE_MASK);
+                        if (cache_tag[cslot] == row + 1) {
+                            gq::dequant_row(w.ple_table.type, cache_data.data() + cslot * rb, c.ple_dim,
+                                            row_out + (size_t)h * c.ple_dim);
+                            continue;
+                        }
+                        misses.push_back({row, (uint32_t)t, (uint32_t)h});
                     }
-                    misses.push_back({row, (uint32_t)t, (uint32_t)h});
                 }
             }
+            if (misses.empty()) return;
+            std::sort(misses.begin(), misses.end(), [](const Miss& a, const Miss& b) { return a.row < b.row; });
+            groups.clear();
+            groups.reserve(misses.size());
+            for (size_t i = 0; i < misses.size();) {
+                const uint64_t row = misses[i].row;
+                size_t j = i + 1;
+                while (j < misses.size() && misses[j].row == row) j++;
+                groups.push_back({row, 0u, (uint32_t)i, (uint32_t)(j - i)});
+                i = j;
+            }
+            const size_t n_groups = groups.size();
+            unique_raw.resize(n_groups * rb);
+            const size_t grain = n_groups >= 1024 ? 32 : 1;
+            std::atomic<size_t> cursor{0};
+            const int nt = (int)std::min<size_t>((size_t)nw, n_groups);
+            dispatch_io(nt, [&](int wid) {
+                HANDLE h = handles[(size_t)wid];
+                for (;;) {
+                    const size_t g0 = cursor.fetch_add(grain, std::memory_order_relaxed);
+                    if (g0 >= n_groups) break;
+                    const size_t g1 = std::min(g0 + grain, n_groups);
+                    for (size_t gi = g0; gi < g1; gi++) {
+                        const Group& grp = groups[gi];
+                        uint8_t* raw = unique_raw.data() + gi * rb;
+                        const uint64_t off = file_offset + grp.row * (uint64_t)rb;
+                        DWORD nb = 0;
+                        BOOL ok = FALSE;
+                        if (off + rb <= file_size) {
+                            OVERLAPPED ov{};
+                            ov.Offset = (DWORD)(off & 0xffffffffull);
+                            ov.OffsetHigh = (DWORD)(off >> 32);
+                            ok = ReadFile(h, raw, (DWORD)rb, &nb, &ov);
+                        }
+                        if (!ok || nb != (DWORD)rb)
+                            std::memcpy(raw, w.ple_table.row((int64_t)grp.row), rb);
+                        for (uint32_t k = 0; k < grp.count; k++) {
+                            const Miss& m = misses[grp.first + k];
+                            gq::dequant_row(w.ple_table.type, raw, c.ple_dim,
+                                            out_base + (size_t)m.t * c.hidden + (size_t)m.h * c.ple_dim);
+                        }
+                    }
+                }
+            });
+            for (size_t gi = 0; gi < n_groups; gi++) {
+                const uint64_t row = groups[gi].row;
+                const size_t cslot = (size_t)(ple_mix_hash(row) & CACHE_MASK);
+                cache_tag[cslot] = row + 1;
+                std::memcpy(cache_data.data() + cslot * rb, unique_raw.data() + gi * rb, rb);
+            }
+            return;
         }
-        if (misses.empty()) return;
 
-        // Sort by row index to deduplicate repeated n-grams within the batch and keep file reads localized.
-        std::sort(misses.begin(), misses.end(), [](const Miss& a, const Miss& b) {
-            return a.row < b.row;
+        // Large prompt path: parallel Phase 1 (hash + lock-free cache lookup + 32-bucket range partition),
+        // parallel Phase 2 (per-bucket sort & deduplication), parallel Phase 3 (32 persistent ReadFile workers).
+        const int p1_workers = std::min(nw, 16);
+        const uint64_t bucket_span = std::max<uint64_t>(1, (max_row + N_BUCKETS - 1) / N_BUCKETS);
+        if (local_buckets.size() < (size_t)p1_workers) {
+            local_buckets.resize((size_t)p1_workers);
+            for (auto& wb : local_buckets) wb.resize(N_BUCKETS);
+        }
+        if (bucket_misses.size() < N_BUCKETS) bucket_misses.resize(N_BUCKETS);
+        if (bucket_groups.size() < N_BUCKETS) bucket_groups.resize(N_BUCKETS);
+
+        dispatch_io(p1_workers, [&](int wid) {
+            auto& lb = local_buckets[(size_t)wid];
+            for (size_t b = 0; b < N_BUCKETS; b++) lb[b].clear();
+            const int t0 = (int)((int64_t)n * wid / p1_workers);
+            const int t1 = (int)((int64_t)n * (wid + 1) / p1_workers);
+            for (int t = t0; t < t1; t++) {
+                const int p = pos0 + t;
+                float* row_out = out_base + (size_t)t * c.hidden;
+                uint64_t mixed = (uint64_t)toks[p] * c.ple_mult[0];
+                bool cut = false;
+                for (int g = 2; g <= c.ple_ngram; g++) {
+                    const int s = g - 1;
+                    cut = cut || p - s < 0 || toks[p - s] == c.ple_eos;
+                    mixed ^= (uint64_t)(cut ? c.ple_eos : toks[p - s]) * c.ple_mult[s];
+                    for (int k = 0; k < c.ple_per_gram; k++) {
+                        const int h = (g - 2) * c.ple_per_gram + k;
+                        const uint64_t row = mixed % c.ple_sizes[h] + c.ple_offsets[h];
+                        const size_t cslot = (size_t)(ple_mix_hash(row) & CACHE_MASK);
+                        if (cache_tag[cslot] == row + 1) {
+                            gq::dequant_row(w.ple_table.type, cache_data.data() + cslot * rb, c.ple_dim,
+                                            row_out + (size_t)h * c.ple_dim);
+                            continue;
+                        }
+                        const size_t b = (size_t)std::min<uint64_t>(N_BUCKETS - 1, row / bucket_span);
+                        lb[b].push_back({row, (uint32_t)t, (uint32_t)h});
+                    }
+                }
+            }
         });
+
+        const int p2_workers = std::min(nw, (int)N_BUCKETS);
+        dispatch_io(p2_workers, [&](int wid) {
+            for (size_t b = (size_t)wid; b < N_BUCKETS; b += (size_t)p2_workers) {
+                auto& bm = bucket_misses[b];
+                size_t total = 0;
+                for (int widx = 0; widx < p1_workers; widx++) total += local_buckets[(size_t)widx][b].size();
+                bm.clear();
+                bm.reserve(total);
+                for (int widx = 0; widx < p1_workers; widx++) {
+                    const auto& src = local_buckets[(size_t)widx][b];
+                    bm.insert(bm.end(), src.begin(), src.end());
+                }
+                auto& bg = bucket_groups[b];
+                bg.clear();
+                if (bm.empty()) continue;
+                std::sort(bm.begin(), bm.end(), [](const Miss& a, const Miss& b2) { return a.row < b2.row; });
+                bg.reserve(bm.size());
+                for (size_t i = 0; i < bm.size();) {
+                    const uint64_t row = bm[i].row;
+                    size_t j = i + 1;
+                    while (j < bm.size() && bm[j].row == row) j++;
+                    bg.push_back({row, (uint32_t)b, (uint32_t)i, (uint32_t)(j - i)});
+                    i = j;
+                }
+            }
+        });
+
+        size_t n_groups = 0;
+        for (size_t b = 0; b < N_BUCKETS; b++) n_groups += bucket_groups[b].size();
+        if (n_groups == 0) return;
         groups.clear();
-        groups.reserve(misses.size());
-        for (size_t i = 0; i < misses.size();) {
-            const uint64_t row = misses[i].row;
-            size_t j = i + 1;
-            while (j < misses.size() && misses[j].row == row) j++;
-            groups.push_back({row, (uint32_t)i, (uint32_t)(j - i)});
-            i = j;
-        }
+        groups.reserve(n_groups);
+        for (size_t b = 0; b < N_BUCKETS; b++)
+            groups.insert(groups.end(), bucket_groups[b].begin(), bucket_groups[b].end());
 
-        const size_t n_groups = groups.size();
         unique_raw.resize(n_groups * rb);
-        const size_t grain = n_groups >= 1024 ? 32 : 1;
+        const size_t grain = 32;
         std::atomic<size_t> cursor{0};
-
-        auto worker = [&](int wid) {
+        const int nt = (int)std::min<size_t>((size_t)nw, n_groups);
+        dispatch_io(nt, [&](int wid) {
             HANDLE h = handles[(size_t)wid];
             for (;;) {
                 const size_t g0 = cursor.fetch_add(grain, std::memory_order_relaxed);
@@ -423,30 +601,16 @@ struct Q4PleReader::Impl {
                     }
                     if (!ok || nb != (DWORD)rb)
                         std::memcpy(raw, w.ple_table.row((int64_t)grp.row), rb);
+                    const auto& bm = bucket_misses[grp.bucket];
                     for (uint32_t k = 0; k < grp.count; k++) {
-                        const Miss& m = misses[grp.first + k];
+                        const Miss& m = bm[grp.first + k];
                         gq::dequant_row(w.ple_table.type, raw, c.ple_dim,
                                         out_base + (size_t)m.t * c.hidden + (size_t)m.h * c.ple_dim);
                     }
                 }
             }
-        };
+        });
 
-        if (pool) {
-            const int nt = (int)std::min<size_t>({handles.size(), (size_t)pool->size(), n_groups});
-            pool->parallel_for(nt, [&](int64_t tb, int64_t te) {
-                for (int64_t wid = tb; wid < te; wid++) worker((int)wid);
-            }, 1);
-        } else {
-            const int nt = (int)std::min<size_t>({handles.size(), (size_t)24, n_groups});
-            std::vector<std::thread> helpers;
-            helpers.reserve((size_t)std::max(0, nt - 1));
-            for (int wid = 1; wid < nt; wid++) helpers.emplace_back(worker, wid);
-            worker(0);
-            for (auto& th : helpers) th.join();
-        }
-
-        // Populate the hot-row cache on one thread (collision-free, deterministic).
         for (size_t gi = 0; gi < n_groups; gi++) {
             const uint64_t row = groups[gi].row;
             const size_t cslot = (size_t)(ple_mix_hash(row) & CACHE_MASK);
@@ -459,6 +623,15 @@ struct Q4PleReader::Impl {
     ~Impl() {
         wait();
 #ifdef _WIN32
+        if (!io_workers.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(job_mu);
+                job_stop = true;
+            }
+            job_cv.notify_all();
+            for (auto& th : io_workers)
+                if (th.joinable()) th.join();
+        }
         for (HANDLE h : handles)
             if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 #endif
@@ -488,9 +661,10 @@ void Q4PleReader::init(const Q4Config& c, const Q4Weights& w, int threads) {
     auto imp = std::make_unique<Impl>();
     imp->row_bytes = w.ple_table.row_bytes;
     imp->file_offset = w.ple_file_offset;
+    imp->max_row = std::max<uint64_t>(1, max_row);
 
     const int hw = (int)std::thread::hardware_concurrency();
-    const int n_handles = std::clamp(std::max(threads, hw > 0 ? std::min(hw, 24) : threads), 1, 32);
+    const int n_handles = std::clamp(std::max(threads, hw > 0 ? std::min(hw, 32) : threads), 1, 32);
     const std::filesystem::path fpath(w.ple_file_path);
     imp->handles.reserve((size_t)n_handles);
     for (int i = 0; i < n_handles; i++) {
@@ -507,6 +681,7 @@ void Q4PleReader::init(const Q4Config& c, const Q4Weights& w, int threads) {
 
     imp->cache_tag.assign(Impl::CACHE_SIZE, 0);
     imp->cache_data.resize(Impl::CACHE_SIZE * imp->row_bytes);
+    imp->start_workers();
     impl_ = std::move(imp);
     direct_ok_ = true;
     if (std::getenv("QW_PROFILE"))

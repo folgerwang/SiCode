@@ -1,0 +1,178 @@
+// Packs planar Q8_0 weights or row-major FP32 tensors into 16 x 32 INT8 cooperative-matrix tiles
+// with per-KGROUP (128 or 256) or per-row (KGROUP == 0) FP32 scales.
+#version 460
+#include "common.glsl"
+#include "q4_codec.glsl"
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Packed { uvec4 v[]; };
+layout(push_constant) uniform PC {
+    uint64_t src, scales, dst, dstScales;
+    uint rows, cols, stride;
+} pc;
+
+uint pack_i8x4(vec4 v) {
+    ivec4 q = clamp(ivec4(roundEven(v)), -127, 127);
+    return (uint(q.x) & 0xffu) | ((uint(q.y) & 0xffu) << 8u) |
+           ((uint(q.z) & 0xffu) << 16u) | ((uint(q.w) & 0xffu) << 24u);
+}
+
+float max4(vec4 v) {
+    vec4 a = abs(v);
+    return max(max(a.x, a.y), max(a.z, a.w));
+}
+
+#if KGROUP == 256
+shared uint tmp[1024];
+#else
+shared uint tmp[512];
+#endif
+#if KGROUP == 0
+shared float rowScale[16];
+#endif
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint rt = gl_WorkGroupID.y;
+    const uint tiles = pc.cols >> 5u;
+    const uint nAligned = (pc.rows + 15u) & ~15u;
+
+#if KGROUP == 0
+    [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+        uint r = sg + it * 4u, row = rt * 16u + r;
+        if (row < pc.rows) {
+#ifdef C_Q8
+            float d = 0.0;
+            for (uint b = lane; b < tiles; b += 32u)
+                d = max(d, abs(F32(pc.scales).v[row * tiles + b]));
+            float max_d = subgroupMax(d);
+            if (lane == 0u) {
+                rowScale[r] = max_d > 0.0 ? (1.0 / max_d) : 0.0;
+                F32(pc.dstScales).v[row] = max_d;
+            }
+#else
+            float am = 0.0;
+            uint rowBase = (row * pc.stride) >> 2u;
+            for (uint c = lane * 4u; c < pc.cols; c += 128u)
+                am = max(am, max4(F4(pc.src).v[rowBase + (c >> 2u)]));
+            float amax = subgroupMax(am);
+            if (lane == 0u) {
+                rowScale[r] = amax > 0.0 ? (127.0 / amax) : 0.0;
+                F32(pc.dstScales).v[row] = amax * (1.0 / 127.0);
+            }
+#endif
+        } else if (lane == 0u) {
+            rowScale[r] = 0.0;
+            F32(pc.dstScales).v[row] = 0.0;
+        }
+    }
+    barrier();
+    const uint subKt = lane >> 3u, subLane = lane & 7u;
+    for (uint c0 = 0u; c0 < pc.cols; c0 += 128u) {
+        const uint col = c0 + lane * 4u;
+        const bool okC = col < pc.cols;
+        [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+            uint r = sg + it * 4u, row = rt * 16u + r;
+            uint p4 = 0u;
+            if (row < pc.rows && okC) {
+#ifdef C_Q8
+                float sc = F32(pc.scales).v[row * tiles + (col >> 5u)] * rowScale[r];
+                uint raw = U32(pc.src).v[(row * pc.cols + col) >> 2u];
+                p4 = pack_i8x4(i8x4(raw) * sc);
+#else
+                vec4 v = F4(pc.src).v[(row * pc.stride + col) >> 2u];
+                p4 = pack_i8x4(v * rowScale[r]);
+#endif
+            }
+            tmp[(subKt * 16u + r) * 8u + subLane] = p4;
+        }
+        barrier();
+        uint kt = (c0 >> 5u) + (tid >> 5u);
+        if (kt < tiles) {
+            uint base = tid * 4u;
+            Packed(pc.dst).v[(rt * tiles + kt) * 32u + (tid & 31u)] =
+                uvec4(tmp[base], tmp[base + 1u], tmp[base + 2u], tmp[base + 3u]);
+        }
+        barrier();
+    }
+#elif KGROUP == 128
+    const uint gIdx = gl_WorkGroupID.x;
+    const uint col = gIdx * 128u + lane * 4u;
+    const bool okC = col < pc.cols;
+    const uint subKt = lane >> 3u, subLane = lane & 7u;
+    [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+        uint r = sg + it * 4u, row = rt * 16u + r;
+        uint p4 = 0u;
+        if (row < pc.rows) {
+#ifdef C_Q8
+            float sc = okC ? F32(pc.scales).v[row * tiles + (col >> 5u)] : 0.0;
+            float max_d = subgroupMax(abs(sc));
+            if (okC) {
+                float ratio = max_d > 0.0 ? (sc / max_d) : 0.0;
+                uint raw = U32(pc.src).v[(row * pc.cols + col) >> 2u];
+                p4 = pack_i8x4(i8x4(raw) * ratio);
+            }
+            if (lane == 0u) F32(pc.dstScales).v[gIdx * nAligned + row] = max_d;
+#else
+            vec4 v = okC ? F4(pc.src).v[(row * pc.stride + col) >> 2u] : vec4(0.0);
+            float amax = subgroupMax(max4(v));
+            float inv = amax > 0.0 ? (127.0 / amax) : 0.0;
+            if (okC) p4 = pack_i8x4(v * inv);
+            if (lane == 0u) F32(pc.dstScales).v[gIdx * nAligned + row] = amax * (1.0 / 127.0);
+#endif
+        } else if (lane == 0u) {
+            F32(pc.dstScales).v[gIdx * nAligned + row] = 0.0;
+        }
+        tmp[(subKt * 16u + r) * 8u + subLane] = p4;
+    }
+    barrier();
+    uint kt = gIdx * 4u + (tid >> 5u);
+    if (kt < tiles) {
+        uint base = tid * 4u;
+        Packed(pc.dst).v[(rt * tiles + kt) * 32u + (tid & 31u)] =
+            uvec4(tmp[base], tmp[base + 1u], tmp[base + 2u], tmp[base + 3u]);
+    }
+#elif KGROUP == 256
+    const uint gIdx = gl_WorkGroupID.x;
+    const uint col0 = gIdx * 256u + lane * 4u, col1 = col0 + 128u;
+    const bool ok0 = col0 < pc.cols, ok1 = col1 < pc.cols;
+    const uint subKt0 = lane >> 3u, subKt1 = subKt0 + 4u, subLane = lane & 7u;
+    [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+        uint r = sg + it * 4u, row = rt * 16u + r;
+        uint p0 = 0u, p1 = 0u;
+        if (row < pc.rows) {
+#ifdef C_Q8
+            float sc0 = ok0 ? F32(pc.scales).v[row * tiles + (col0 >> 5u)] : 0.0;
+            float sc1 = ok1 ? F32(pc.scales).v[row * tiles + (col1 >> 5u)] : 0.0;
+            float max_d = subgroupMax(max(abs(sc0), abs(sc1)));
+            float inv_d = max_d > 0.0 ? (1.0 / max_d) : 0.0;
+            if (ok0) p0 = pack_i8x4(i8x4(U32(pc.src).v[(row * pc.cols + col0) >> 2u]) * (sc0 * inv_d));
+            if (ok1) p1 = pack_i8x4(i8x4(U32(pc.src).v[(row * pc.cols + col1) >> 2u]) * (sc1 * inv_d));
+            if (lane == 0u) F32(pc.dstScales).v[gIdx * nAligned + row] = max_d;
+#else
+            vec4 v0 = ok0 ? F4(pc.src).v[(row * pc.stride + col0) >> 2u] : vec4(0.0);
+            vec4 v1 = ok1 ? F4(pc.src).v[(row * pc.stride + col1) >> 2u] : vec4(0.0);
+            float amax = subgroupMax(max(max4(v0), max4(v1)));
+            float inv = amax > 0.0 ? (127.0 / amax) : 0.0;
+            if (ok0) p0 = pack_i8x4(v0 * inv);
+            if (ok1) p1 = pack_i8x4(v1 * inv);
+            if (lane == 0u) F32(pc.dstScales).v[gIdx * nAligned + row] = amax * (1.0 / 127.0);
+#endif
+        } else if (lane == 0u) {
+            F32(pc.dstScales).v[gIdx * nAligned + row] = 0.0;
+        }
+        tmp[(subKt0 * 16u + r) * 8u + subLane] = p0;
+        tmp[(subKt1 * 16u + r) * 8u + subLane] = p1;
+    }
+    barrier();
+    [[unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
+        uint idx = pass * 128u + tid;
+        uint kt = gIdx * 8u + (idx >> 5u);
+        if (kt < tiles) {
+            uint base = idx * 4u;
+            Packed(pc.dst).v[(rt * tiles + kt) * 32u + (idx & 31u)] =
+                uvec4(tmp[base], tmp[base + 1u], tmp[base + 2u], tmp[base + 3u]);
+        }
+    }
+#endif
+}

@@ -234,7 +234,7 @@ public:
             if ((coop_ || std::strstr(s.name, "_coop") == nullptr) &&
                 (dp4a_ || std::strstr(s.name, "_dp4a") == nullptr) &&
                 (attn_i8_ || (!std::string_view(s.name).ends_with("_kv8") && std::strcmp(s.name, "attention_coop_selected_i8") != 0)) &&
-                (coop_i8_ || std::strncmp(s.name, "mmq_", 4) != 0) &&
+                (coop_i8_ || (std::strncmp(s.name, "mmq_", 4) != 0 && std::strstr(s.name, "_i8") == nullptr)) &&
                 (sparse_coop() || !std::string_view(s.name).starts_with("attention_coop_selected")))
                 pipelines_[s.name] = make_pipeline(s);
         std::fprintf(stderr, "[vulkan] %s | subgroup %u-%u | shared mem %u KB | tensor cores (coop matrix f16): %s"

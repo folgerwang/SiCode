@@ -6,19 +6,24 @@
 //   HC_COMBINE  x[t][s]  += 2 * sigmoid(inj[t][s] / hc) * blk[t]       thread = (dim, token)
 //   HC_CAT      out[t][s] = (e[t] | h[t][s]), rows of 2 * dim          thread = (2 * dim, token * hc + stream)
 //               (input of the MTP draft block's eh projection)
-//   HC_STEP     decode path (hc <= 4, dim <= 4096), workgroup = (token, stream): an optional HC_COMBINE of the
-//               block before (inj_in, blk), then HC_NORM, then this stream's part of the mixer's injection
-//               logits, inj_out[t][s][j] = sum_d W[j][s][d] * out[t][s][d] (W plain floats, hc rows of hc * dim;
-//               the logit of stream j is the sum of the parts over s). Three dispatches in one.
+//   HC_STEP     fused combine + norm + injection logits (hc <= 4, dim <= 4096), workgroup = (token, stream):
+//               optional HC_COMBINE of the block before (inj_in, blk), then HC_NORM, then this stream's part
+//               of the mixer's injection logits inj_out[t][s][j]. With PACK_I8_KG256 it also writes the
+//               packed 16x32 INT8 tiles and KGROUP=256 scales of out[t][s] directly for hc_down.
 #version 460
 #include "common.glsl"
 
 layout(local_size_x = 256) in;
 #if defined(HC_STEP) || defined(HC_COMBINE_NORM)
 layout(push_constant) uniform PC {
-    uint64_t a, b, c;  // x, w, out
-    uint64_t winj, inj_out, inj_in, blk;  // 0 = no injection logits / no combine first
+    uint64_t a, b, c;                    // x, w, out
+    uint64_t winj, inj_out, inj_in, blk; // 0 = no injection logits / no combine first
+#ifdef PACK_I8_KG256
+    uint64_t pack_x, pack_sx;            // packed 16x32 INT8 tiles & KG256 scales for hc_down
+    uint dim, hc, n;
+#else
     uint dim, hc;
+#endif
     float eps;
 } pc;
 #ifdef HC_STEP
@@ -36,11 +41,127 @@ layout(push_constant) uniform PC {
 shared float red[8];
 #endif
 
+#ifdef PACK_I8_KG256
+uint pack_i8x4(vec4 v) {
+    ivec4 q = clamp(ivec4(roundEven(v)), -127, 127);
+    return (uint(q.x) & 0xffu) | ((uint(q.y) & 0xffu) << 8u) |
+           ((uint(q.z) & 0xffu) << 16u) | ((uint(q.w) & 0xffu) << 24u);
+}
+float max4(vec4 v) {
+    vec4 a = abs(v);
+    return max(max(a.x, a.y), max(a.z, a.w));
+}
+#endif
+
 void main() {
-#if defined(HC_STEP)
-    // Every thread reads its (up to 16) elements first and uses them afterwards: a thread stalls on a read whose
-    // value the next instruction needs, so a loop that reads and uses element after element pays one memory
-    // latency per element.
+#if defined(HC_STEP) && defined(PACK_I8_KG256)
+    // Stream-contiguous subgroup layout: each subgroup processes 256 floats (2 vec4s/lane = 1 KGROUP=256 group).
+    // Grid: (nAligned, hc), where t >= pc.n zeroes padded tail rows of the last 16-token INT8 tile.
+    const uint t = gl_WorkGroupID.x, s = gl_WorkGroupID.y;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, tid = gl_LocalInvocationID.x;
+    const uint width = pc.dim >> 2u;
+    const uint gPerStream = pc.dim >> 8u;
+    const uint totalTiles = (pc.hc * pc.dim) >> 5u;
+    const uint nAligned = (pc.n + 15u) & ~15u;
+    const uint tokTile = t >> 4u, locT = t & 15u;
+    const uint subKt0 = lane >> 3u, subKt1 = subKt0 + 4u, subLane = lane & 7u;
+
+    if (t >= pc.n) {
+        [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+            const uint g = k * 8u + sg;
+            if (g < gPerStream) {
+                const uint gGlob = s * gPerStream + g;
+                const uint kt0 = gGlob * 8u + subKt0, kt1 = gGlob * 8u + subKt1;
+                U32W(pc.pack_x).v[((tokTile * totalTiles + kt0) * 16u + locT) * 8u + subLane] = 0u;
+                U32W(pc.pack_x).v[((tokTile * totalTiles + kt1) * 16u + locT) * 8u + subLane] = 0u;
+                if (lane == 0u) F32(pc.pack_sx).v[gGlob * nAligned + t] = 0.0;
+            }
+        }
+        return;
+    }
+
+    const bool pre = pc.inj_in != 0ul, inj = pc.winj != 0ul;
+    F4 x4 = F4(pc.a + uint64_t(t * pc.hc + s) * pc.dim * 4u);
+    F4 o4 = F4(pc.c + uint64_t(t * pc.hc + s) * pc.dim * 4u);
+    F4 w4 = F4(pc.b + uint64_t(s) * pc.dim * 4u);
+    F4 blk4 = F4(pc.blk + uint64_t(t) * pc.dim * 4u);
+    float coef = 0.0;
+    if (pre) {
+        F32 ji = F32(pc.inj_in + uint64_t(t) * pc.hc * pc.hc * 4u);
+        float lg = 0.0;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) lg += k < pc.hc ? ji.v[k * pc.hc + s] : 0.0;
+        coef = 2.0 * sigmoid(lg / float(pc.hc));
+    }
+
+    vec4 xv0[2], xv1[2];
+    float ss = 0.0;
+    [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+        const uint g = k * 8u + sg;
+        if (g < gPerStream) {
+            const uint i0 = g * 64u + lane, i1 = i0 + 32u;
+            vec4 a0 = x4.v[i0], a1 = x4.v[i1];
+            if (pre) {
+                a0 = fma(vec4(coef), blk4.v[i0], a0);
+                a1 = fma(vec4(coef), blk4.v[i1], a1);
+                x4.v[i0] = a0;
+                x4.v[i1] = a1;
+            }
+            xv0[k] = a0; xv1[k] = a1;
+            ss += dot(a0, a0) + dot(a1, a1);
+        } else {
+            xv0[k] = vec4(0.0); xv1[k] = vec4(0.0);
+        }
+    }
+    ss = subgroupAdd(ss);
+    if (lane == 0u) red8[sg] = ss;
+    barrier();
+    float tot = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) tot += red8[i];
+    const float r = inversesqrt(tot / float(pc.dim) + pc.eps);
+
+    float p[4];
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) p[j] = 0.0;
+    const uint hcw = pc.hc * width;
+    F4 winj4 = F4(pc.winj);
+    [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+        const uint g = k * 8u + sg;
+        if (g < gPerStream) {
+            const uint i0 = g * 64u + lane, i1 = i0 + 32u;
+            const vec4 v0 = (xv0[k] * r) * w4.v[i0];
+            const vec4 v1 = (xv1[k] * r) * w4.v[i1];
+            o4.v[i0] = v0;
+            o4.v[i1] = v1;
+            if (inj) {
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    if (j < pc.hc) {
+                        const uint woff = j * hcw + s * width;
+                        p[j] += dot(winj4.v[woff + i0], v0) + dot(winj4.v[woff + i1], v1);
+                    }
+                }
+            }
+            const float amax = subgroupMax(max(max4(v0), max4(v1)));
+            const float inv = amax > 0.0 ? (127.0 / amax) : 0.0;
+            const uint gGlob = s * gPerStream + g;
+            const uint kt0 = gGlob * 8u + subKt0, kt1 = gGlob * 8u + subKt1;
+            U32W(pc.pack_x).v[((tokTile * totalTiles + kt0) * 16u + locT) * 8u + subLane] = pack_i8x4(v0 * inv);
+            U32W(pc.pack_x).v[((tokTile * totalTiles + kt1) * 16u + locT) * 8u + subLane] = pack_i8x4(v1 * inv);
+            if (lane == 0u) F32(pc.pack_sx).v[gGlob * nAligned + t] = amax * (1.0 / 127.0);
+        }
+    }
+    if (inj) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const float rj = subgroupAdd(p[j]);
+            if (lane == 0u) redj[j][sg] = rj;
+        }
+        barrier();
+        if (tid < pc.hc) {
+            float tj = 0.0;
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) tj += redj[tid][i];
+            F32(pc.inj_out).v[(t * pc.hc + s) * pc.hc + tid] = tj;
+        }
+    }
+#elif defined(HC_STEP)
+    // Keep only xv[4] (16 regs) live across the RMSNorm barrier; stream L2-hot w and winj after the barrier.
     const uint t = gl_WorkGroupID.x, s = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
     const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     const bool pre = pc.inj_in != 0ul, inj = pc.winj != 0ul;
@@ -54,26 +175,12 @@ void main() {
         [[unroll]] for (uint k = 0; k < 4u; k++) lg += k < pc.hc ? ji.v[k * pc.hc + s] : 0.0;
         coef = 2.0 * sigmoid(lg / float(pc.hc));
     }
-    vec4 xv[4], wv[4], bv[4];
+    vec4 xv[4], bv[4];
     [[unroll]] for (uint k = 0; k < 4u; k++) {
         const uint i = tid + 256u * k;
         const bool ok = i < width;
         xv[k] = ok ? x4.v[i] : vec4(0.0);
-        wv[k] = ok ? w4.v[i] : vec4(0.0);
         bv[k] = ok && pre ? blk4.v[i] : vec4(0.0);
-    }
-    vec4 wj[4][4];
-    [[unroll]] for (uint j = 0; j < 4u; j++)
-        [[unroll]] for (uint k = 0; k < 4u; k++) wj[j][k] = vec4(0.0);
-    if (inj) {
-        const uint hcw = pc.hc * width;
-        F4 winj4 = F4(pc.winj);
-        [[unroll]] for (uint j = 0; j < 4u; j++) {
-            [[unroll]] for (uint k = 0; k < 4u; k++) {
-                const uint i = tid + 256u * k;
-                if (j < pc.hc && i < width) wj[j][k] = winj4.v[j * hcw + s * width + i];
-            }
-        }
     }
     float ss = 0.0;
     [[unroll]] for (uint k = 0; k < 4u; k++) {
@@ -94,11 +201,18 @@ void main() {
     const float r = inversesqrt(tot / float(pc.dim) + pc.eps);
     float p[4];
     [[unroll]] for (uint j = 0; j < 4u; j++) p[j] = 0.0;
+    const uint hcw = pc.hc * width;
+    F4 winj4 = F4(pc.winj);
     [[unroll]] for (uint k = 0; k < 4u; k++) {
         const uint i = tid + 256u * k;
-        const vec4 v = (xv[k] * r) * wv[k];
-        if (i < width) o4.v[i] = v;
-        [[unroll]] for (uint j = 0; j < 4u; j++) p[j] += dot(wj[j][k], v);
+        if (i < width) {
+            const vec4 v = (xv[k] * r) * w4.v[i];
+            o4.v[i] = v;
+            if (inj) {
+                [[unroll]] for (uint j = 0; j < 4u; j++)
+                    if (j < pc.hc) p[j] += dot(winj4.v[j * hcw + s * width + i], v);
+            }
+        }
     }
     if (inj) {  // this stream's part of the logits: inj_out[t][s][j]
         [[unroll]] for (uint j = 0; j < 4u; j++) {
