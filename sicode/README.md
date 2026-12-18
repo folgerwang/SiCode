@@ -97,7 +97,10 @@ Use the ID from the saved goal in these terminal commands (the browser provides 
 /orbit run 1
 /orbit reviewed 1
 /orbit done 1
+/orbit disk C:\
 ```
+
+`/orbit disk` (or **New C: Disk & Memory Scan Task** in the Orbit panel) starts a local-only Orbit task that uses the read-only `scan_disk` tool to inspect drive capacity, largest folders/files, cache/temp hotspots, and RAM/VRAM/virtual-memory files (`hiberfil.sys`, `pagefile.sys`, `swapfile.sys`), then produces a prioritized cleanup and memory optimization plan without deleting or modifying any files.
 
 Each goal can watch one workspace file. The browser checks for changes when opening a task or the Orbit panel and on
 window focus. The visible browser also refreshes its review count once a minute while the panel is closed.

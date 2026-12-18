@@ -112,7 +112,8 @@ class Workspace:
 
     def path(self, rel):
         p = os.path.realpath(os.path.join(self.root, rel))
-        if p != self.root and not p.startswith(self.root + os.sep):
+        prefix = self.root if self.root.endswith(os.sep) else self.root + os.sep
+        if p != self.root and not p.startswith(prefix):
             raise ValueError(f"{rel} is outside the workspace")
         return p
 
@@ -286,10 +287,17 @@ class Workspace:
         self.show_plan(plan)
         return "plan updated"
 
+    def scan_disk(self, path="", max_depth=4, top_n=20, timeout=60):
+        from . import diskscan
+        return clip(diskscan.scan_disk(
+            path, max_depth=max_depth, top_n=top_n, timeout=timeout,
+            workspace_root=self.root, should_stop=self.should_stop,
+        ))
+
     def call(self, name, args):
         fn = {"read_file": self.read_file, "write_file": self.write_file, "edit_file": self.edit_file,
-              "list_files": self.list_files, "search": self.search, "run_command": self.run_command,
-              "update_plan": self.update_plan}.get(name)
+              "list_files": self.list_files, "search": self.search, "scan_disk": self.scan_disk,
+              "run_command": self.run_command, "update_plan": self.update_plan}.get(name)
         if fn is None:
             return f"error: unknown tool {name}"
         try:
@@ -320,6 +328,13 @@ TOOLS = [
     _tool("search", "Search file contents with a regular expression. Returns path:line: text.",
           {"pattern": {**S, "description": "Python regular expression."},
            "glob": {**S, "description": "Only search files matching this glob. Default *."}}, ["pattern"]),
+    _tool("scan_disk", "Scan disk space, directory sizes, largest files, cache/temp hotspots, and RAM/VRAM/virtual-memory "
+          "footprint on a local drive or folder (such as C:\\ or a subfolder). Strictly read-only; works outside the "
+          "workspace without shell commands.",
+          {"path": {**S, "description": "Local drive or folder path to scan (default C:\\ on Windows, / on POSIX)."},
+           "max_depth": {**I, "description": "Subdirectory depth to summarize (1-5, default 4)."},
+           "top_n": {**I, "description": "Number of largest folders and files to list (5-50, default 20)."},
+           "timeout": {**I, "description": "Scan time budget in seconds (5-180, default 60)."}}, []),
     _tool("run_command", "Run a shell command in the workspace root (Windows cmd) and return its exit code and output. "
           "Use it to build and to run tests.",
           {"command": S, "timeout": {**I, "description": "Seconds. Default 300."}}, ["command"]),

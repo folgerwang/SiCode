@@ -6,8 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sicode import orbit
+from sicode import diskscan, orbit
 from sicode.cli import App
+from sicode.tools import Workspace
 from sicode.web import Task, Web
 
 
@@ -168,3 +169,70 @@ class ProjectMemoryTest(unittest.TestCase):
         app.command("/orbit off")
         app.turn("ordinary")
         self.assertEqual(app.claude_turn.call_args.args[0], "ordinary")
+
+    def test_scan_disk_is_readonly_outside_workspace_and_rejects_unc(self):
+        ws_dir = self.memory.root / "project"
+        external = self.memory.root / "fake_drive"
+        ws_dir.mkdir()
+        (external / "Users" / "demo" / "cache").mkdir(parents=True)
+        (external / "hiberfil.sys").write_bytes(b"h" * 4096)
+        (external / "pagefile.sys").write_bytes(b"p" * 2048)
+        big = external / "Users" / "demo" / "cache" / "trace.utrace"
+        big.write_bytes(b"x" * 16384)
+
+        approve_cmd = Mock(side_effect=AssertionError("scan_disk must not run shell commands"))
+        approve_edit = Mock(side_effect=AssertionError("scan_disk must not edit files"))
+        ws = Workspace(str(ws_dir), approve_cmd, approve_edit)
+        report = ws.call("scan_disk", {"path": str(external), "max_depth": 4, "top_n": 10, "timeout": 15})
+        self.assertNotIn("error:", report)
+        self.assertIn("hiberfil.sys", report)
+        self.assertIn("pagefile.sys", report)
+        self.assertIn("trace.utrace", report)
+        approve_cmd.assert_not_called()
+        approve_edit.assert_not_called()
+
+        err = ws.call("scan_disk", {"path": r"\\remote-server\share"})
+        self.assertIn("Network/UNC shares are not scanned", err)
+
+    def test_orbit_disk_command_reuses_empty_task_or_creates_new_orbit_task(self):
+        scan_dir = self.memory.root / "drive_c"
+        scan_dir.mkdir()
+        web = self.make_web()
+        empty_task = web.tasks["t"]
+
+        with patch.object(web, "_start_work", return_value=True) as start:
+            r1 = web.api("/api/orbit", {}, {"task": "t", "command": f"disk {scan_dir}"})
+            self.assertNotIn("created_task", r1)
+            self.assertTrue(r1["orbit_mode"])
+            self.assertTrue(empty_task.orbit_mode)
+            self.assertIn("Orbit: Scan", empty_task.title)
+            self.assertEqual(start.call_args.args[0], empty_task)
+            self.assertEqual(start.call_args.args[2], "local")
+            self.assertIn("scan_disk", start.call_args.args[1])
+            self.assertIn("Strictly read-only", start.call_args.args[1])
+
+        web.tasks["chat"] = Task(str(self.memory.root), "chat")
+        web.tasks["chat"].items.append({"type": "user", "text": "existing work", "route": "cloud"})
+        with patch.object(web, "_start_work", return_value=True) as start:
+            r2 = web.api("/api/orbit", {}, {"task": "chat", "command": f"disk {scan_dir}"})
+            created_id = r2.get("created_task")
+            self.assertTrue(created_id)
+            self.assertFalse(web.tasks["chat"].orbit_mode)
+            created_task = web.tasks[created_id]
+            self.assertTrue(created_task.orbit_mode)
+            self.assertTrue(Task.load(self.memory.root / f"tasks/{created_id}.json").orbit_mode)
+            self.assertEqual(start.call_args.args[0], created_task)
+            self.assertEqual(start.call_args.args[2], "local")
+
+    def test_terminal_orbit_disk_activates_local_only_scan(self):
+        scan_dir = self.memory.root / "drive_c"
+        scan_dir.mkdir()
+        args = SimpleNamespace(mode="ask", dir=str(self.memory.root), planner="api", cloud=100)
+        with patch("sicode.cli.load_config", return_value={}):
+            app = App(args)
+        app.local_turn, app.claude_turn = Mock(), Mock()
+        app.command(f"/orbit disk {scan_dir}")
+        self.assertTrue(app.orbit_mode)
+        app.claude_turn.assert_not_called()
+        self.assertEqual(app.local_turn.call_count, 1)
+        self.assertIn("scan_disk", app.local_turn.call_args.args[0])

@@ -1413,8 +1413,33 @@ class Web:
     def _orbit_command(self, task, command):
         memory = orbit.ProjectMemory(task.workspace)
         action, _, arg = command.strip().partition(" ")
+        if action == "disk":
+            prompt = orbit.disk_optimization_prompt(arg, workspace_root=task.workspace)
+            title = orbit.disk_task_title(arg, workspace_root=task.workspace)
+            created_id = None
+            with self.lock:
+                if task.items or task.id in self.active:
+                    target = Task(task.workspace)
+                    target.orbit_mode = True
+                    target.title = title
+                    target.save()
+                    self.tasks[target.id] = target
+                    created_id = target.id
+                else:
+                    target = task
+                    prev_mode, prev_title = target.orbit_mode, target.title
+                    target.orbit_mode = True
+                    target.title = title
+                    try:
+                        target.save()
+                    except OSError:
+                        target.orbit_mode, target.title = prev_mode, prev_title
+                        raise
+                self._start_work(target, prompt, "local")
+            self.push_state()
+            return "Started local disk & memory optimization scan.", created_id
         if action not in ("on", "run", "goal", "remember"):
-            return memory.command(command)
+            return memory.command(command), None
         goal = memory.goal(arg.strip()) if action == "run" else None
         with self.lock:
             if task.id in self.active:
@@ -1430,9 +1455,9 @@ class Web:
                     raise
             if goal:
                 self._start_work(task, goal, "local")
-                return "Started local work on this goal."
+                return "Started local work on this goal.", None
         self.push_state()
-        return message
+        return message, None
 
     def api(self, path, q, body):
         if path == "/api/state":
@@ -1481,13 +1506,17 @@ class Web:
             if not t:
                 return {"error": "No such task."}
             memory = orbit.ProjectMemory(t.workspace)
-            message = ""
+            message, created_id = "", None
             if "command" in body:
                 command = body["command"]
                 if not isinstance(command, str):
                     return {"error": "Expected an Orbit command."}
-                message = self._orbit_command(t, command)
-            return {"entries": memory.entries(check_files=True), "message": message, "orbit_mode": t.orbit_mode}
+                message, created_id = self._orbit_command(t, command)
+            target_task = self.tasks.get(created_id, t) if created_id else t
+            res = {"entries": memory.entries(check_files=True), "message": message, "orbit_mode": target_task.orbit_mode}
+            if created_id:
+                res["created_task"] = created_id
+            return res
         if path == "/api/new":
             root = os.path.realpath(body.get("workspace") or self.a.dir)
             if not os.path.isdir(root):
@@ -1506,7 +1535,7 @@ class Web:
             if media and (t.orbit_mode or capture is not None):
                 return {"error": orbit.TEXT_ONLY}
             if capture is not None:
-                return {"orbit_message": self._orbit_command(t, capture)}
+                return {"orbit_message": self._orbit_command(t, capture)[0]}
             if not text and media:
                 text = "Please inspect the attached media."
             if not self._start_work(t, text, body.get("route"), media=media):

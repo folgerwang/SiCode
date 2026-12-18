@@ -13,10 +13,48 @@ HELP = ("/orbit shows this workspace's goals and preferences.\n"
         "/orbit goal <goal>   ·   /orbit remember <preference>\n"
         "/orbit watch <goal ID> <relative file> (or off)   ·   /orbit reviewed <goal ID>\n"
         "/orbit remind <goal ID> YYYY-MM-DD (or off)\n"
-        "/orbit run <goal ID>   ·   /orbit done <goal ID>   ·   /orbit forget <ID>")
+        "/orbit run <goal ID>   ·   /orbit done <goal ID>   ·   /orbit forget <ID>\n"
+        "/orbit disk [drive or folder]   ·   read-only disk & memory optimization scan")
 
 TEXT_ONLY = "Orbit uses the local text model. Remove media or send a text description."
 GOAL_PREFIX = "Work on this saved goal: "
+
+
+def default_disk_target():
+    return "C:\\" if os.name == "nt" else "/"
+
+
+def disk_task_title(path="", workspace_root=None):
+    from . import diskscan
+    target = diskscan.resolve_scan_target(path, workspace_root=workspace_root)
+    return f"Orbit: Scan {target} disk space & memory optimization"
+
+
+def disk_goal_text(path=""):
+    target = (path or "").strip() or default_disk_target()
+    return (
+        f"Scan {target} using scan_disk (and drill into the largest folders) to report disk usage, "
+        "RAM/VRAM/virtual-memory files, and prioritized read-only cleanup & memory optimization tasks."
+    )
+
+
+def disk_optimization_prompt(path="", workspace_root=None):
+    from . import diskscan
+    target = diskscan.resolve_scan_target(path, workspace_root=workspace_root)
+    return (
+        f"Scan {target} using the scan_disk tool (and call scan_disk on the largest subdirectories as needed "
+        "to inspect what is inside them) to figure out where disk space is going and check physical RAM, GPU VRAM, "
+        "and virtual-memory / hibernation files (hiberfil.sys, pagefile.sys, swapfile.sys).\n"
+        "Strictly read-only: NEVER delete, move, or modify any files, and do NOT run shell commands.\n"
+        "Produce a concise, actionable report with:\n"
+        "1. Drive & Memory Overview: total/used/free space on the volume, physical RAM & GPU VRAM usage, and "
+        "root virtual-memory / hibernation file sizes.\n"
+        "2. Largest Space Consumers: Markdown table of the top directories, cache/temp/trace hotspots, and "
+        "single oversized files with exact sizes.\n"
+        "3. Prioritized Disk & Memory Optimization Tasks: numbered checklist ranked by reclaimable GiB and safety "
+        "(Safe caches/temp/traces, Virtual memory & hibernation tuning, Large model/build/project archives to review), "
+        "listing exact paths, estimated GiB saved, and safe read-only instructions the user can run if they choose."
+    )
 
 
 def capture_request(text):

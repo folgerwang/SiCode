@@ -838,6 +838,10 @@ class App:
                     goal = memory.goal(arg[4:].strip())
                     self.orbit_mode = True
                     self.turn("[l] " + goal)
+                elif arg == "disk" or arg.startswith("disk "):
+                    prompt = orbit.disk_optimization_prompt(arg[4:].strip(), workspace_root=self.ws.root)
+                    self.orbit_mode = True
+                    self.turn("[l] " + prompt)
                 else:
                     print(memory.command(arg))
                     if arg.partition(" ")[0] in ("goal", "remember"):

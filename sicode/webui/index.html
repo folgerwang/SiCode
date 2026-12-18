@@ -106,6 +106,12 @@ button.danger:hover:not(:disabled) { background: rgba(190, 40, 40, .08); }
 #orbitForm { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 14px; }
 #orbitForm button { margin-top: 12px; }
 #orbitStatus:empty { margin: 0; }
+#orbitQuick { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 4px; align-items: center; }
+#orbitHelp { margin: 12px 0; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 13px; background: var(--code); }
+#orbitHelp summary { cursor: pointer; font-weight: 600; color: var(--text); }
+#orbitHelp ol, #orbitHelp ul { margin: 8px 0 4px; padding-left: 1.35em; color: var(--dim); }
+#orbitHelp li { margin: 4px 0; }
+#orbitHelp code { font-family: var(--mono); font-size: .88em; background: var(--card); border: 1px solid var(--line); padding: 1px 5px; border-radius: 4px; color: var(--text); }
 #scroll { flex: 1; overflow-y: auto; padding: 22px 24px 8px; }
 #feed { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
 .empty { max-width: 620px; margin: 9vh auto 0; text-align: center; }
@@ -341,10 +347,27 @@ dialog input[type=text], dialog input[type=password], dialog select { width: 100
   Orbit · Local model only</h3><button class="ghost" data-close>Close</button></div><div class="db">
   <p id="orbitInfo" class="dim"></p>
   <button id="orbitEnable" class="primary" hidden>Use Orbit for this task</button>
+  <div id="orbitQuick">
+    <button id="orbitDiskTask" type="button" title="Create and run a read-only local Orbit task that scans C: drive space, caches, and memory/pagefile usage">New C: Disk &amp; Memory Scan Task</button>
+    <button id="orbitDiskGoal" type="button" class="ghost" title="Save C: drive disk &amp; memory optimization as a reusable Orbit goal">Save C: Scan Goal</button>
+  </div>
+  <details id="orbitHelp">
+    <summary>How to use Orbit</summary>
+    <ol>
+      <li><strong>Save a Goal</strong> for recurring work, or a <strong>Preference</strong> for rules included in every Orbit prompt.</li>
+      <li>On any goal, use <strong>Watch file</strong> to flag changes or <strong>Set reminder</strong> for a review date &mdash; Orbit shows a badge in the toolbar when something needs attention.</li>
+      <li>Click <strong>Run locally</strong> to have your local model work on that goal with zero cloud usage, or start a <strong>New C: Disk &amp; Memory Scan Task</strong> for a read-only storage and cleanup report.</li>
+    </ol>
+    <ul>
+      <li><strong>Chat shortcuts:</strong> start a message with <code>Project goal: ...</code> or <code>Remember for this project: ...</code></li>
+      <li><strong>Terminal:</strong> <code>/orbit on</code>, <code>/orbit disk [path]</code>, <code>/orbit goal ...</code>, <code>/orbit watch &lt;id&gt; &lt;file|off&gt;</code>, <code>/orbit run &lt;id&gt;</code></li>
+      <li><strong>Scope:</strong> saved per workspace folder and shared across tasks in that folder. Start a new task to return to cloud/mix routing.</li>
+    </ul>
+  </details>
   <div id="orbitEntries"></div>
   <form id="orbitForm"><label for="orbitKind">Save to this workspace</label>
   <select id="orbitKind"><option value="goal">Goal</option><option value="remember">Preference</option></select>
-  <label for="orbitText">Description</label><input type="text" id="orbitText" required maxlength="500">
+  <label for="orbitText">Description</label><input type="text" id="orbitText" required maxlength="500" placeholder="e.g. Check README.md for outdated commands">
   <button class="primary" type="submit">Save</button></form>
   <p class="dim" role="status" id="orbitStatus"></p>
 </div></dialog>
@@ -602,7 +625,7 @@ function md(src, stages) {
 }
 
 // --- items of a task ---
-const TOOL = {read_file: 'Read', list_files: 'Listed files', search: 'Searched'};
+const TOOL = {read_file: 'Read', list_files: 'Listed files', search: 'Searched', scan_disk: 'Scanned disk'};
 function status(it) {
   const m = {running: ['working', 'wait'], pending: ['needs your answer', 'wait'], done: ['', 'ok'], applied: ['applied', 'ok'],
     declined: ['declined', 'bad'], error: ['failed', 'bad'], stopped: ['stopped', 'bad']}[it.status] || ['', ''];
@@ -838,6 +861,7 @@ function renderBar() {
   $('attach').title = localOrbit ? 'Orbit supports text and workspace files' : 'Attach image, video or audio';
   $('orbitEnable').hidden = localOrbit;
   $('orbitEnable').disabled = outdated;
+  $('orbitQuick').hidden = outdated;
   $('orbitForm').hidden = outdated;
   $('orbitInfo').textContent = localOrbit
     ? 'This task stays local. Start a new task to use cloud or mix.'
@@ -1043,6 +1067,10 @@ async function refreshOrbit(command) {
     if (id !== cur || seq !== orbitRequest) return false;
     if (r.error) throw new Error(r.error);
     if (typeof orbitMode(r) !== 'boolean') throw new Error('Restart SiCode to use local-only Orbit.');
+    if (r.created_task) {
+      await openTask(r.created_task);
+      return true;
+    }
     if (orbitMode(r) && !orbitMode(task)) {
       task[endpoint + '_mode'] = true;
       renderBar();
@@ -1077,11 +1105,13 @@ async function refreshOrbit(command) {
           const file = prompt('Workspace-relative file to watch', item.file || '');
           if (file) refreshOrbit('watch ' + item.id + ' ' + file);
         });
+        if (item.file) button('Stop watching', () => refreshOrbit('watch ' + item.id + ' off'));
         button('Complete', () => refreshOrbit('done ' + item.id));
       } else button('Forget', () => refreshOrbit('forget ' + item.id));
       box.append(group);
     }
-    if (!r.entries.length) box.append(el('p', 'dim', 'No saved goals or preferences.'));
+    if (!r.entries.length) box.append(el('p', 'dim', 'No saved goals or preferences yet. Add one below to get started.'));
+    if (!$('orbitHelp').dataset.toggled) $('orbitHelp').open = !r.entries.length;
     setOrbitCount(reviewCount);
     $('orbitStatus').textContent = command === 'on' ? 'Orbit is local only.' : r.message;
     return true;
@@ -1090,8 +1120,16 @@ async function refreshOrbit(command) {
     return false;
   }
 }
+$('orbitHelp').addEventListener('toggle', () => { if ($('orbitDlg').open) $('orbitHelp').dataset.toggled = '1'; });
+$('orbitKind').onchange = () => {
+  $('orbitText').placeholder = $('orbitKind').value === 'goal'
+    ? 'e.g. Check README.md for outdated commands'
+    : 'e.g. Keep answers concise and never edit files without asking';
+};
 $('orbitOpen').onclick = () => { if (cur) { $('orbitDlg').showModal(); refreshOrbit(); } };
 $('orbitEnable').onclick = async () => { if (await refreshOrbit('on')) $('orbitDlg').close(); };
+$('orbitDiskTask').onclick = async () => { if (await refreshOrbit('disk')) $('orbitDlg').close(); };
+$('orbitDiskGoal').onclick = () => refreshOrbit('goal Scan C:\\ using scan_disk (and drill into the largest folders) to report disk usage, RAM/VRAM/virtual-memory files, and prioritized read-only cleanup & memory optimization tasks.');
 $('orbitForm').onsubmit = async e => {
   e.preventDefault();
   const field = $('orbitText'), text = field.value.trim();
