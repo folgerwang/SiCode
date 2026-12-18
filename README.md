@@ -144,7 +144,8 @@ Windows, where the driver reports what all programs use; elsewhere 6 GB). `--exp
 never takes more than is free: an overcommitted card is much slower. Closing other programs that hold VRAM is the
 easiest way to make the model faster.
 
-Vulkan keeps a fixed pool of KV pages in VRAM. The default pool covers 8,192 tokens per attention layer.
+Vulkan keeps a fixed pool of KV pages in VRAM. The default pool covers 8,192 tokens per attention layer (32,768 tokens
+automatically on ≥ 24 GiB GPUs when using ≤ 8-bit KV).
 `QW_KV_PAGES` sets the resident token budget per layer, rounded up to whole pages. Host backing grows
 with the conversation. During long prompts with GPU sparse selection, spilled keys and values are copied
 once per layer and batch into available expert scratch space so the attention queries can reuse them.
@@ -177,10 +178,10 @@ alongside prompt throughput. Model mappings and the OS file cache also consume R
 separately and record the prompt chunk sizes. See [benchmarking host memory](docs/flash-next-host-memory.md).
 
 For Flash-Next prompt processing, both GPU backends use cached GPU experts plus CPU misses below 1,024 input tokens.
-Longer inputs stream experts to the GPU. With the host expert arena, Vulkan uses 8,192-token chunks and finishes in
-one pass when up to 12,288 tokens remain. CUDA tries up to 32,768 tokens per chunk. Both reduce the chunk if its
-buffers exceed the memory budget. Set `QW_STREAM_MIN` to change the streaming threshold or `QW_STREAM_CHUNK` to
-set a fixed upper limit for testing. `QW_PROFILE=1` reports each streamed chunk's actual token count.
+Longer inputs stream experts to the GPU. With the host expert arena and zero-allocation cache leasing, Vulkan and CUDA
+process up to 32,768 tokens in a single streamed pass and restore hot experts asynchronously on the transfer queue. Both
+reduce the chunk if its buffers exceed the memory budget. Set `QW_STREAM_MIN` to change the streaming threshold or
+`QW_STREAM_CHUNK` to set a fixed upper limit for testing. `QW_PROFILE=1` reports each streamed chunk's actual token count.
 
 On compatible GPUs, chunks of at least 512 tokens use tiled DeltaNet projections and recurrence. For chunks of
 at least 2,048 tokens that exceed the sparse attention budget, Vulkan selects attention blocks on the GPU.
@@ -188,11 +189,11 @@ CUDA uses CPU block selection by default. Set `QW_SPARSE_PROMPT=1` to enable GPU
 `QW_SPARSE_PROMPT=0` to use CPU selection on Vulkan. Reduced-precision projections can change block choices
 and logits. CUDA builds require the CUDA toolkit's cuBLAS runtime.
 
-Set `QW_MMQ=1` to try integer matrix multiplication for streamed prompt experts. It supports Q4_K, Q5_K,
-Q6_K, Q5_1 and Q8_0 expert weights. CUDA requires an SM 8.0 or newer GPU and kernel image. Vulkan requires a
-32-lane subgroup with signed INT8 16×16×32 cooperative matrices, INT32 accumulation and 38 KiB of shared
-memory. The backend reports whether it can use MMQ at startup. `QW_GPU_PROFILE=1` shows the executed
-`mmq_expert_*` shaders on Vulkan or the MMQ product count on CUDA. `QW_MMQ=0` selects the default kernels.
+On Vulkan, integer matrix multiplication (`QW_MMQ`) defaults to `1` when the GPU provides a 32-lane subgroup with signed
+INT8 16×16×32 cooperative matrices, INT32 accumulation and at least 38 KiB of shared memory (`QW_MMQ=0` disables it). On
+CUDA, set `QW_MMQ=1` on SM 8.0 or newer GPUs. It supports Q4_K, Q5_K,
+Q6_K, Q5_1 and Q8_0 expert weights. The backend reports whether it is using MMQ at startup. `QW_GPU_PROFILE=1` shows the executed
+`mmq_expert_*` shaders on Vulkan or the MMQ product count on CUDA.
 Run `python tests/check_mmq.py cuda` or `python tests/check_mmq.py vulkan` to compare the two paths.
 
 On Vulkan, `QW_ATTN_I8=1` by itself selects the contiguous INT8 attention path. This path stores keys and values as signed bytes with an FP16 scale per 64 features.
@@ -232,6 +233,21 @@ off, expert cache started from saved usage statistics, about 3.4 GB of VRAM held
 | This engine, CUDA (`main`, 2026-12-02) | 81 / 72 / 68 / 64 / 78 | 73 |
 | This engine, Vulkan with `QW_TAIL_SKIP=7` | 128 / 113 / 100 / 99 / 124 | 113 |
 | [Strata](https://github.com/Niko1221/Strata) 0.1.59, same GGUF (2026-12-01) | 122 / 125 / 135 / 131 / 149 | 132 |
+
+**Paired fresh-process comparison (2026-12-17, RTX 5090 32 GB, 253.7 GiB RAM, full routing with tail-skip off on both engines, ~19.0 GiB uniform expert cache, 32,768 resident INT8 KV tokens, JSON-verified, median of 2 interleaved runs):**
+
+| Workload | Engine | Startup (s) | Prefill (tok/s) | Visible decode (tok/s) | Prompt + decode (s) | Peak RSS (GiB) |
+|---|---|---:|---:|---:|---:|---:|
+| Short input – long answer (34 -> 151 tok) | This engine, Vulkan | **19.4** | **95.5** | **112.4** | **1.702** | **91.3** |
+| | Strata 0.1.59 (`--prefill auto`) | 38.4 | 73.3 | 75.9 | 2.454 | 105.5 |
+| Medium lookup (2,949 tok) | This engine, Vulkan | **18.9** | **2,376** | **63.8** | **1.492** | **91.3** |
+| | Strata 0.1.59 (`--prefill auto`) | 37.0 | 2,283 | 55.2 | 1.637 | 105.8 |
+| Long lookup (9,282 tok) | This engine, Vulkan | **19.2** | **5,551** | **62.1** | **1.930** | **91.3** |
+| | Strata 0.1.59 (`--prefill auto`) | 35.9 | 5,364 | 55.6 | 2.126 | 105.7 |
+| Source review (20,865 -> 80 tok) | This engine, Vulkan | **18.9** | 5,638 | **68.3** | 4.872 | **92.0** |
+| | Strata 0.1.59 (`--prefill auto`) | 36.8 | **6,289** | 60.8 | **4.634** | 105.7 |
+
+Raw per-run timings, hashes and memory samples: [docs/benchmarks/flash-next-vulkan-strata-2026-12-17.csv](docs/benchmarks/flash-next-vulkan-strata-2026-12-17.csv) and [docs/flash-next-host-memory.md](docs/flash-next-host-memory.md).
 
 | Engine (2026-12-01) | Reading a 5,679-token prompt (tok/s) | Generation after it (tok/s) |
 |---|---|---|

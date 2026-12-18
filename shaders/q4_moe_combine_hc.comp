@@ -1,7 +1,5 @@
 // Fused MoE combine + hyper-connection residual injection (replaces comb_weights + moe_combine_set + hc_combine).
-// Reads GPU expert outputs from fp32 `ey` (row < gpu_rows) and CPU expert outputs from fp16 `cy16` (row >= gpu_rows),
-// applies router weights `selw` directly, adds the shared expert, and injects into all `hc` residual streams of `x`
-// without touching intermediate `mix_` in VRAM.
+// Vectorized over vec4 (4 features per thread) with shared per-token routing metadata.
 #version 460
 #include "common.glsl"
 
@@ -12,36 +10,71 @@ layout(push_constant) uniform PC {
     uint inj_parts;  // 1: inj holds per-stream parts [t][s][j] (HC_STEP), the logit of stream j is their sum
 } pc;
 
+shared uint sh_rids[64];
+shared float sh_selw[64];
+shared float sh_coef[16];
+shared float sh_sg;
+
 void main() {
-    const uint d = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
-    if (d >= pc.dim) return;
-    F32 sy = F32(pc.sy), ey = F32(pc.ey), selw = F32(pc.selw);
-    U32 cy16 = U32(pc.cy16), rids = U32(pc.row_ids);
-    float blk = sigmoid(F32(pc.sgate).v[t]) * sy.v[t * pc.dim + d];
+    const uint tid = gl_LocalInvocationID.x, d4 = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    const uint width = pc.dim >> 2u;
+    const bool fast_meta = pc.top_k <= 64u && pc.hc <= 16u;
+    if (fast_meta) {
+        const uint base = t * pc.top_k;
+        if (tid < pc.top_k) {
+            sh_rids[tid] = U32(pc.row_ids).v[base + tid];
+            sh_selw[tid] = F32(pc.selw).v[base + tid];
+        }
+        if (tid < pc.hc) {
+            F32 inj = F32(pc.inj);
+            float lg = 0.0;
+            if (pc.inj_parts != 0u) {
+                for (uint k = 0; k < pc.hc; k++) lg += inj.v[(t * pc.hc + k) * pc.hc + tid];
+            } else {
+                lg = inj.v[t * pc.hc + tid];
+            }
+            sh_coef[tid] = 2.0 * sigmoid(lg / float(pc.hc));
+        }
+        if (tid == 0u) sh_sg = sigmoid(F32(pc.sgate).v[t]);
+        barrier();
+    }
+    if (d4 >= width) return;
+
+    F4 sy4 = F4(pc.sy), ey4 = F4(pc.ey);
+    U2 cy16_2 = U2(pc.cy16);
+    float sg = fast_meta ? sh_sg : sigmoid(F32(pc.sgate).v[t]);
+    vec4 blk = sg * sy4.v[t * width + d4];
+
     const uint base = t * pc.top_k;
     for (uint k = 0; k < pc.top_k; k++) {
-        const uint r = rids.v[base + k];
-        const float w = selw.v[base + k];
-        float v;
+        const uint r = fast_meta ? sh_rids[k] : U32(pc.row_ids).v[base + k];
+        const float w = fast_meta ? sh_selw[k] : F32(pc.selw).v[base + k];
+        vec4 v;
         if (r < pc.gpu_rows) {
-            v = ey.v[r * pc.dim + d];
+            v = ey4.v[r * width + d4];
         } else {
-            const uint idx = (r - pc.gpu_rows) * pc.dim + d;
-            const vec2 p = unpackHalf2x16(cy16.v[idx >> 1]);
-            v = (idx & 1u) == 0u ? p.x : p.y;
+            const uvec2 h2 = cy16_2.v[(r - pc.gpu_rows) * width + d4];
+            v = vec4(unpackHalf2x16(h2.x), unpackHalf2x16(h2.y));
         }
-        blk += w * v;
+        blk = fma(vec4(w), v, blk);
     }
-    F32 x = F32(pc.x + uint64_t(t) * pc.hc * pc.dim * 4u);
-    F32 inj = F32(pc.inj);
-    for (uint s = 0; s < pc.hc; s++) {
-        float lg;
-        if (pc.inj_parts != 0u) {
-            lg = 0.0;
-            for (uint k = 0; k < pc.hc; k++) lg += inj.v[(t * pc.hc + k) * pc.hc + s];
-        } else {
-            lg = inj.v[t * pc.hc + s];
+
+    F4 x4 = F4(pc.x + uint64_t(t) * pc.hc * pc.dim * 4u);
+    if (fast_meta) {
+        for (uint s = 0; s < pc.hc; s++) {
+            x4.v[s * width + d4] = fma(vec4(sh_coef[s]), blk, x4.v[s * width + d4]);
         }
-        x.v[s * pc.dim + d] += 2.0 * sigmoid(lg / float(pc.hc)) * blk;
+    } else {
+        F32 inj = F32(pc.inj);
+        for (uint s = 0; s < pc.hc; s++) {
+            float lg = 0.0;
+            if (pc.inj_parts != 0u) {
+                for (uint k = 0; k < pc.hc; k++) lg += inj.v[(t * pc.hc + k) * pc.hc + s];
+            } else {
+                lg = inj.v[t * pc.hc + s];
+            }
+            float coef = 2.0 * sigmoid(lg / float(pc.hc));
+            x4.v[s * width + d4] = fma(vec4(coef), blk, x4.v[s * width + d4]);
+        }
     }
 }

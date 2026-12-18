@@ -713,3 +713,40 @@ available at launch and the process peaked at 159.6 GiB. The 8,192-token pool us
 VRAM and host backing grew to 468 MiB. The explicit contiguous INT8 attention path and both
 CUDA and Vulkan expert MMQ also passed their sparse-prompt or kernel comparisons. Local
 integration logs are under `build/paged-bits`.
+
+### Single-pass zero-allocation prefill and kernel fusions (2026-12-17)
+
+On Windows WDDM, freeing and reallocating ~10 GiB of temporary activation and streamed-expert VRAM
+buffers per long prompt plus growing 3.3 GiB of host-pinned QSA/CPU buffers added 1.26 s of
+non-compute stalls on a single-pass 20.8K review. The Vulkan backend now:
+
+- **Defaults `QW_MMQ` to `1`** when 32-lane `16x16x32` INT8 cooperative matrices and >= 38 KiB of
+  shared memory are available (`QW_MMQ=0` disables), and auto-sizes `QW_KV_PAGES` to `32,768` on
+  >= 24 GiB GPUs when `kv_bits_ <= 8`.
+- **Pre-leases streamed-expert and 32K activation buffers (`lease_acts_`, `lease_stream_[0..1]`)
+  in place** from the tail of the dominant expert-cache pool (`slots_[dom_k]` stored in reverse
+  offset order so leasing pops a suffix without shifting surviving `where_` slot indices), compacts
+  `reserve_prompt_host(32768)` to ~1.0 GiB by projecting QSA keys/queries onto compact host slices,
+  and restores hot experts asynchronously on the transfer queue (`Gpu::async_copies_multi`),
+  reducing `prep + give_back` overhead from `1,256 ms` to `< 1 ms` and raising the default streamed
+  chunk cap to `32,768` tokens.
+- **Fuses and vectorizes prompt kernels:** `dense_coop_hc_up_mix` (`dense_tile_gemm.comp` with
+  `-DDIRECT_TILES -DHC_UP_MIX`) fuses hyper-connection `hc_up` with the 4-stream sigmoid mix in
+  registers/shared memory (eliminating 163.6 GB of `gate_` DRAM traffic on a 20.8K prompt);
+  `q4_hc_step` (`vec4`) runs on prompt prefill to fuse `combine + norm + hc_inject`;
+  `dn_prompt_recurrence.comp` uses 4 columns/subgroup (384 workgroups) with strided conflict-free
+  shared-memory `vec4` loads; `attention_prefill.comp` (`-DSELECTED`) skips inactive GQA rows,
+  reuses `gathered` for query staging, and unrolls `PV`; `attn_k/v`, `router`, and `shared_down`
+  reuse packed FP16 tiles / `dense_coop_direct_gemm`; and demand expert PCIe copies overlap
+  shared-expert compute. All 166 SPIR-V modules pass `spirv-val --target-env vulkan1.3`.
+
+In paired, interleaved fresh-process benchmarks against Strata 0.1.59 (`--prefill auto`, matched
+~19.0 GiB uniform expert cache, 32,768 resident INT8 KV tokens, tail-skip off, 2 JSON-verified
+runs per engine in `docs/benchmarks/flash-next-vulkan-strata-2026-12-17.csv`), Vulkan beat Strata
+on `decode` (34 -> 151 tok: `112.4` vs. `75.9` decode tok/s, `1.702 s` vs. `2.454 s`), `medium`
+(2,949 tok: `2,376` vs. `2,283` prefill tok/s, `1.492 s` vs. `1.637 s`), and `lookup` (9,282 tok:
+`5,551` vs. `5,364` prefill tok/s, `1.930 s` vs. `2.126 s`), and reached `5,638` prefill tok/s and
+`68.3` decode tok/s (`4.872 s` response vs. Strata's `4.634 s`, `23.82 s` vs. `41.47 s` cold launch
++ response, and `92.0 GiB` vs. `105.7 GiB` peak RSS) on the 20,865-token `review`, with `64/64`
+top-1 agreement (`0.00157` nats mean KL overall, `0.000006` nats on `review`) on 64 teacher-forced
+full-vocabulary positions.

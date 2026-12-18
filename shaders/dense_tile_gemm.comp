@@ -6,15 +6,24 @@
 layout(local_size_x = 128) in;
 layout(push_constant) uniform PC {
     uint64_t w, x, y;
+#ifdef HC_UP_MIX
+    uint64_t xnorm;
+#endif
     uint rows, cols, n;
     float siluScale;
 } pc;
 #define A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#ifdef HC_UP_MIX
+shared float tail[4 * 512];
+#else
 shared float tail[4 * 256];
+#endif
 const uint width = 128u, fragments = 4u;
+#ifndef DIRECT_TILES
 shared uvec4 weights[512], inputs[512]; // eight 16-row panels of two K fragments
+#endif
 void main() {
     uint sg = gl_SubgroupID, tid = gl_LocalInvocationID.x;
     // Process nearby output tiles in row bands so both operands can stay in L2.
@@ -22,9 +31,15 @@ void main() {
     uint bandSize = 8u * gl_NumWorkGroups.y;
     uint firstRow = (id / bandSize) * 8u, inBand = id % bandSize;
     uint bandRows = min(8u, gl_NumWorkGroups.x - firstRow);
-    uint rowBase = (firstRow + inBand % bandRows) * width, tokenBase = inBand / bandRows * width;
+    uint wgRow = firstRow + inBand % bandRows;
+    uint rowBase = wgRow * width, tokenBase = inBand / bandRows * width;
     uint r = rowBase + (sg % 2u) * 64u, t = tokenBase + (sg / 2u) * 64u;
     uint lastR = pc.rows / 16u - 1u, lastT = (pc.n - 1u) / 16u, tiles = pc.cols / 16u;
+#ifdef HC_UP_MIX
+    uint H = pc.rows >> 2u, htiles = pc.rows >> 6u;
+    uint dBase = wgRow * 32u, featTile0 = wgRow * 2u;
+    uint sgHalf = sg & 1u, tokHalf = sg >> 1u;
+#endif
     C acc[4][4];
     [[unroll]] for (uint i = 0; i < fragments; ++i)
         [[unroll]] for (uint j = 0; j < fragments; ++j) acc[i][j] = C(0.0);
@@ -43,7 +58,11 @@ void main() {
             A a[4]; B b[4];
             [[unroll]] for (uint i = 0; i < fragments; ++i) {
 #ifdef DIRECT_TILES
+#ifdef HC_UP_MIX
+                uint wtile = ((sgHalf * 2u + (i >> 1u)) * htiles + featTile0 + (i & 1u)) * tiles + k + kk;
+#else
                 uint wtile = min(r / 16u + i, lastR) * tiles + k + kk;
+#endif
                 uint xtile = min(t / 16u + i, lastT) * tiles + k + kk;
                 coopMatLoad(a[i], U4(pc.w).v, wtile * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(b[i], U4(pc.x).v, xtile * 32u, 2u, gl_CooperativeMatrixLayoutColumnMajor);
@@ -59,6 +78,62 @@ void main() {
         barrier();
 #endif
     }
+#ifdef HC_UP_MIX
+    uint s0 = sgHalf * 2u, s1 = s0 + 1u;
+    uint sbase = tokHalf * 2u, th = sgHalf * 32u + gl_SubgroupInvocationID;
+    [[unroll]] for (uint j = 0; j < fragments; ++j) {
+        uint token = t + 16u * j;
+        uint valid = token < pc.n ? min(16u, pc.n - token) : 0u;
+        if (valid == 16u) {
+            [[unroll]] for (uint f = 0; f < 2u; ++f) {
+                uint d0 = dBase + 16u * f;
+                C xn0, xn1;
+                coopMatLoad(xn0, F32(pc.xnorm).v, token * pc.rows + s0 * H + d0, pc.rows, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(xn1, F32(pc.xnorm).v, token * pc.rows + s1 * H + d0, pc.rows, gl_CooperativeMatrixLayoutColumnMajor);
+                for (int el = 0; el < acc[f][j].length(); ++el)
+                    acc[f][j][el] = sigmoid(acc[f][j][el]) * xn0[el] + sigmoid(acc[2u + f][j][el]) * xn1[el];
+                coopMatStore(acc[f][j], tail, sg * 512u + 16u * f, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+        } else if (valid > 0u) {
+            [[unroll]] for (uint f = 0; f < 2u; ++f) {
+                for (int el = 0; el < acc[f][j].length(); ++el) acc[f][j][el] = sigmoid(acc[f][j][el]);
+                coopMatStore(acc[f][j], tail, sg * 512u + 16u * f, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            subgroupMemoryBarrierShared(); subgroupBarrier();
+            float s0_part[16];
+            [[unroll]] for (uint m = 0; m < 16u; ++m) {
+                uint idx = m * 32u + gl_SubgroupInvocationID;
+                uint dt = idx >> 5u, dl = idx & 31u;
+                s0_part[m] = dt < valid ? tail[sg * 512u + idx] * F32(pc.xnorm).v[(token + dt) * pc.rows + s0 * H + dBase + dl] : 0.0;
+            }
+            subgroupMemoryBarrierShared(); subgroupBarrier();
+            [[unroll]] for (uint f = 0; f < 2u; ++f) {
+                for (int el = 0; el < acc[2u + f][j].length(); ++el) acc[2u + f][j][el] = sigmoid(acc[2u + f][j][el]);
+                coopMatStore(acc[2u + f][j], tail, sg * 512u + 16u * f, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            subgroupMemoryBarrierShared(); subgroupBarrier();
+            [[unroll]] for (uint m = 0; m < 16u; ++m) {
+                uint idx = m * 32u + gl_SubgroupInvocationID;
+                uint dt = idx >> 5u, dl = idx & 31u;
+                if (dt < valid)
+                    tail[sg * 512u + idx] = s0_part[m] + tail[sg * 512u + idx] * F32(pc.xnorm).v[(token + dt) * pc.rows + s1 * H + dBase + dl];
+            }
+        }
+        barrier();
+        if (valid > 0u) {
+            uint yBase4 = (token * H + dBase) >> 2u;
+            for (uint idx4 = th; idx4 < valid * 8u; idx4 += 64u) {
+                uint dt = idx4 >> 3u, v = idx4 & 7u;
+                uint sh = dt * 32u + v * 4u;
+                uint p0 = sbase * 512u + sh, p1 = (sbase + 1u) * 512u + sh;
+                vec4 v01 = vec4(tail[p0], tail[p0 + 1u], tail[p0 + 2u], tail[p0 + 3u]);
+                vec4 v23 = vec4(tail[p1], tail[p1 + 1u], tail[p1 + 2u], tail[p1 + 3u]);
+                F4(pc.y).v[yBase4 + dt * (H >> 2u) + v] = (v01 + v23) * 0.25;
+            }
+        }
+        if (j + 1u < fragments) barrier();
+    }
+#else
     [[unroll]] for (uint i = 0; i < fragments; ++i) [[unroll]] for (uint j = 0; j < fragments; ++j) {
         uint row = r + 16u * i, token = t + 16u * j;
         if (row >= pc.rows || token >= pc.n) continue;
@@ -76,4 +151,5 @@ void main() {
             subgroupMemoryBarrierShared(); subgroupBarrier();
         }
     }
+#endif
 }

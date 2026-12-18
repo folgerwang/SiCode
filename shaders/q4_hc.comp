@@ -44,8 +44,9 @@ void main() {
     const uint t = gl_WorkGroupID.x, s = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
     const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     const bool pre = pc.inj_in != 0ul, inj = pc.winj != 0ul;
-    F32 x = F32(pc.a + uint64_t(t * pc.hc + s) * pc.dim * 4u), o = F32(pc.c + uint64_t(t * pc.hc + s) * pc.dim * 4u);
-    F32 w = F32(pc.b + uint64_t(s) * pc.dim * 4u);
+    const uint width = pc.dim >> 2u;
+    F4 x4 = F4(pc.a + uint64_t(t * pc.hc + s) * pc.dim * 4u), o4 = F4(pc.c + uint64_t(t * pc.hc + s) * pc.dim * 4u);
+    F4 w4 = F4(pc.b + uint64_t(s) * pc.dim * 4u), blk4 = F4(pc.blk + uint64_t(t) * pc.dim * 4u);
     float coef = 0.0;
     if (pre) {  // the logits of the mixer before, as its per-stream parts
         F32 ji = F32(pc.inj_in + uint64_t(t) * pc.hc * pc.hc * 4u);
@@ -53,31 +54,36 @@ void main() {
         [[unroll]] for (uint k = 0; k < 4u; k++) lg += k < pc.hc ? ji.v[k * pc.hc + s] : 0.0;
         coef = 2.0 * sigmoid(lg / float(pc.hc));
     }
-    float xv[16], wv[16], bv[16];
-    [[unroll]] for (uint k = 0; k < 16u; k++) {
+    vec4 xv[4], wv[4], bv[4];
+    [[unroll]] for (uint k = 0; k < 4u; k++) {
         const uint i = tid + 256u * k;
-        const bool ok = i < pc.dim;
-        xv[k] = ok ? x.v[i] : 0.0;
-        wv[k] = ok ? w.v[i] : 0.0;
-        bv[k] = ok && pre ? F32(pc.blk).v[t * pc.dim + i] : 0.0;
+        const bool ok = i < width;
+        xv[k] = ok ? x4.v[i] : vec4(0.0);
+        wv[k] = ok ? w4.v[i] : vec4(0.0);
+        bv[k] = ok && pre ? blk4.v[i] : vec4(0.0);
     }
-    float wj[4][16];
-    const uint hcd = pc.hc * pc.dim;
-    [[unroll]] for (uint j = 0; j < 4u; j++) {
-        [[unroll]] for (uint k = 0; k < 16u; k++) {
-            const uint i = tid + 256u * k;
-            wj[j][k] = inj && j < pc.hc && i < pc.dim ? F32(pc.winj).v[j * hcd + s * pc.dim + i] : 0.0;
+    vec4 wj[4][4];
+    [[unroll]] for (uint j = 0; j < 4u; j++)
+        [[unroll]] for (uint k = 0; k < 4u; k++) wj[j][k] = vec4(0.0);
+    if (inj) {
+        const uint hcw = pc.hc * width;
+        F4 winj4 = F4(pc.winj);
+        [[unroll]] for (uint j = 0; j < 4u; j++) {
+            [[unroll]] for (uint k = 0; k < 4u; k++) {
+                const uint i = tid + 256u * k;
+                if (j < pc.hc && i < width) wj[j][k] = winj4.v[j * hcw + s * width + i];
+            }
         }
     }
     float ss = 0.0;
-    [[unroll]] for (uint k = 0; k < 16u; k++) {
-        xv[k] += coef * bv[k];
-        ss += xv[k] * xv[k];
+    [[unroll]] for (uint k = 0; k < 4u; k++) {
+        xv[k] = fma(vec4(coef), bv[k], xv[k]);
+        ss += dot(xv[k], xv[k]);
     }
     if (pre) {
-        [[unroll]] for (uint k = 0; k < 16u; k++) {
+        [[unroll]] for (uint k = 0; k < 4u; k++) {
             const uint i = tid + 256u * k;
-            if (i < pc.dim) x.v[i] = xv[k];
+            if (i < width) x4.v[i] = xv[k];
         }
     }
     ss = subgroupAdd(ss);
@@ -88,11 +94,11 @@ void main() {
     const float r = inversesqrt(tot / float(pc.dim) + pc.eps);
     float p[4];
     [[unroll]] for (uint j = 0; j < 4u; j++) p[j] = 0.0;
-    [[unroll]] for (uint k = 0; k < 16u; k++) {
+    [[unroll]] for (uint k = 0; k < 4u; k++) {
         const uint i = tid + 256u * k;
-        const float v = xv[k] * r * wv[k];
-        if (i < pc.dim) o.v[i] = v;
-        [[unroll]] for (uint j = 0; j < 4u; j++) p[j] += wj[j][k] * v;
+        const vec4 v = (xv[k] * r) * wv[k];
+        if (i < width) o4.v[i] = v;
+        [[unroll]] for (uint j = 0; j < 4u; j++) p[j] += dot(wj[j][k], v);
     }
     if (inj) {  // this stream's part of the logits: inj_out[t][s][j]
         [[unroll]] for (uint j = 0; j < 4u; j++) {
@@ -141,12 +147,17 @@ void main() {
     }
     for (uint i = tid + 4096u; i < pc.dim; i += 256u) o.v[i] = x.v[i] * r * w.v[i];
 #elif defined(HC_MIX)
-    const uint d = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
-    if (d >= pc.dim) return;
-    F32 xs = F32(pc.a + uint64_t(t) * pc.hc * pc.dim * 4u), g = F32(pc.b + uint64_t(t) * pc.hc * pc.dim * 4u);
-    float acc = 0.0;
-    for (uint s = 0; s < pc.hc; s++) acc += xs.v[s * pc.dim + d] * sigmoid(g.v[s * pc.dim + d]);
-    F32(pc.c).v[t * pc.dim + d] = acc / float(pc.hc);
+    const uint d4 = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    const uint width = pc.dim >> 2u;
+    if (d4 >= width) return;
+    F4 xs = F4(pc.a + uint64_t(t) * pc.hc * pc.dim * 4u), g = F4(pc.b + uint64_t(t) * pc.hc * pc.dim * 4u);
+    vec4 acc = vec4(0.0);
+    for (uint s = 0; s < pc.hc; s++) {
+        vec4 gv = g.v[s * width + d4];
+        vec4 sv = vec4(sigmoid(gv.x), sigmoid(gv.y), sigmoid(gv.z), sigmoid(gv.w));
+        acc = fma(xs.v[s * width + d4], sv, acc);
+    }
+    F4(pc.c).v[t * width + d4] = acc * (1.0 / float(pc.hc));
 #elif defined(HC_BROADCAST)
     const uint d = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
     const uint width = pc.dim / 4u;

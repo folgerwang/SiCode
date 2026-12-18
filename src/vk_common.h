@@ -147,8 +147,8 @@ public:
         const char* mmq = std::getenv("QW_MMQ");
         // The fused gate/up pipeline uses 38 KiB of workgroup memory.
         coop_i8_ = coop_ && coop_i8_ && props_.limits.maxComputeSharedMemorySize >= 38 * 1024 &&
-                   mmq && std::atoi(mmq) != 0;
-        if (mmq && std::atoi(mmq) != 0)
+                   (!mmq || std::atoi(mmq) != 0);
+        if (!mmq || std::atoi(mmq) != 0)
             std::fprintf(stderr, "[vulkan] streamed expert MMQ: %s\n",
                          coop_i8_ ? "enabled (16x16x32 INT8)" : "unavailable on this device or configuration");
         if (coop_) enable.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
@@ -456,6 +456,15 @@ public:
         vkCmdDispatchIndirect(cmd_, args.b->buf, args.off);
         mark(name);
     }
+    // Compute-only memory barrier: keeps concurrent transfer operations uninterrupted.
+    void compute_barrier() {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
     // Full memory barrier between compute / transfer / indirect / host stages.
     void barrier() {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -490,6 +499,38 @@ public:
         VK_CHECK(vkQueueSubmit(queue_, 1, &si, fence_));
         VK_CHECK(vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX));
         VK_CHECK(vkResetFences(dev_, 1, &fence_));
+    }
+
+    struct CopyOp { Buf* src; Buf* dst; VkBufferCopy region; };
+    void async_copies_multi(const std::vector<CopyOp>& ops) {
+        if (ops.empty()) return;
+        if (tqueue_ == VK_NULL_HANDLE) {
+            VK_CHECK(vkResetCommandBuffer(aux_, 0));
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            VK_CHECK(vkBeginCommandBuffer(aux_, &bi));
+            for (const auto& op : ops) vkCmdCopyBuffer(aux_, op.src->buf, op.dst->buf, 1, &op.region);
+            VK_CHECK(vkEndCommandBuffer(aux_));
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &aux_;
+            VK_CHECK(vkQueueSubmit(queue_, 1, &si, fence_));
+            VK_CHECK(vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX));
+            VK_CHECK(vkResetFences(dev_, 1, &fence_));
+            return;
+        }
+        async_wait();
+        VK_CHECK(vkResetCommandBuffer(tcmd_, 0));
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        VK_CHECK(vkBeginCommandBuffer(tcmd_, &bi));
+        for (const auto& op : ops) vkCmdCopyBuffer(tcmd_, op.src->buf, op.dst->buf, 1, &op.region);
+        VK_CHECK(vkEndCommandBuffer(tcmd_));
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &tcmd_;
+        VK_CHECK(vkQueueSubmit(tqueue_, 1, &si, tfence_));
+        async_busy_ = true;
     }
 
     // Copy-only submission on the transfer queue (the copy engine): returns without waiting, the copies run

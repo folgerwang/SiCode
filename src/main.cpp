@@ -482,9 +482,9 @@ int main(int argc, char** argv) {
             if (be->pos() + (int)(ids.size() + gen_prompt.size()) >= be->max_ctx()) throw std::runtime_error("context full");
 
             auto ts = std::chrono::steady_clock::now();
-            be->forward(ids.data(), (int)ids.size(), logits.data());
+            be->forward(ids.data(), (int)ids.size(), gen_prompt.empty() ? logits.data() : nullptr);
             if (!o.keep_think) be->save_state();
-            be->forward(gen_prompt.data(), (int)gen_prompt.size(), logits.data());
+            if (!gen_prompt.empty()) be->forward(gen_prompt.data(), (int)gen_prompt.size(), logits.data());
             const size_t n_prefill = ids.size() + gen_prompt.size();
             double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
             // With hide_think, reasoning is not printed: "thinking" gets a dot every 2 seconds until </think>.

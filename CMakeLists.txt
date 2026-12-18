@@ -133,6 +133,7 @@ if(QW_VULKAN)
         "q4_gemm_q6k|q4_gemm.comp|-DC_Q6K"
         "q4_gemm_coop_q8|q4_gemm_coop.comp|-DC_Q8"
         "dense_coop_direct_gemm|dense_tile_gemm.comp|-DDIRECT_TILES"
+        "dense_coop_hc_up_mix|dense_tile_gemm.comp|-DDIRECT_TILES -DHC_UP_MIX"
         "q4_gemm_coop_q8_swiglu|q4_gemm_coop.comp|-DC_Q8 -DSWIGLU"
         "q4_gemm_coop_f32|q4_gemm_coop.comp|-DC_F32"
         "q4_gemm_coop_f32_swiglu|q4_gemm_coop.comp|-DC_F32 -DSWIGLU"

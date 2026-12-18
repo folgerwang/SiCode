@@ -6,6 +6,37 @@ the native rows still needed for other formats, the largest source layer and 8 G
 The December 9 measurements below used the earlier duplicate-arena configuration. All RAM figures
 are process working sets or OS-reported available memory as labeled.
 
+## RTX 5090 comparison, December 17, 2026
+
+Qwen3.8-Flash-Next UD-Q4_K_XL ran on one RTX 5090 with 32 GB of VRAM, 253.7 GiB of OS-visible RAM
+and 199–205 GiB available before each process. Each entry is the median of two fresh interleaved
+processes (`vulkan -> strata` in round 1, `strata -> vulkan` in round 2) with GPU timestamps off.
+Both engines used identical formatted prompt IDs (verified by SHA-256), greedy generation, 32,768
+resident INT8 KV tokens per layer, automatic single-pass prefill up to 32,768 tokens, and full
+expert routing (`QW_TAIL_SKIP=0`, `STRATA_ROUTE_TAIL_SKIP=0`). Vulkan used its default 19.0 GiB
+uniform expert cache (`6,387` slots), shared host expert arena, in-place zero-allocation cache
+leasing and default INT8 expert MMQ. Strata 0.1.59 used an 18.91 GiB uniform expert cache (`6,480`
+slots), `--prefill auto`, and its 26.8 GiB PLE table in RAM.
+
+| Workload | Engine | Startup, s | Prompt tok/s | Visible decode tok/s | Prompt + decode, s | Peak process RSS, GiB |
+|---|---|---:|---:|---:|---:|---:|
+| Short-input long-answer, 34 -> 151 tok | Vulkan | 19.37 | 95.5 | 112.4 | 1.702 | 91.3 |
+| | Strata 0.1.59 | 38.41 | 73.3 | 75.9 | 2.454 | 105.5 |
+| Medium lookup, 2,949 tok | Vulkan | 18.93 | 2,376 | 63.8 | 1.492 | 91.3 |
+| | Strata 0.1.59 | 36.99 | 2,283 | 55.2 | 1.637 | 105.8 |
+| Long lookup, 9,282 tok | Vulkan | 19.15 | 5,551 | 62.1 | 1.930 | 91.3 |
+| | Strata 0.1.59 | 35.86 | 5,364 | 55.6 | 2.126 | 105.7 |
+| Source review, 20,865 -> 80 tok | Vulkan | 18.94 | 5,638 | 68.3 | 4.872 | 92.0 |
+| | Strata 0.1.59 | 36.84 | 6,289 | 60.8 | 4.634 | 105.7 |
+
+Every run parsed to the exact expected JSON object or array (`quality_pass=True`). Vulkan streamed
+each long prompt in one pass (`58.8 GiB` on medium, `61.1 GiB` on lookup, `64.7 GiB` on review,
+down from `106.7 GiB` and `179.1 GiB` under the earlier 8K cap) with `0.00–0.01 s` stream wait on
+lookup and review and `0.00 s` cache-restoration stall. Across a separate 64-position full-vocabulary
+(`248,320`-token) teacher-forced check on lookup and review with drafting disabled, top-1 tokens
+agreed at all 64 positions (`64/64`), with mean KL divergence `0.003127` nats on lookup and
+`0.000006` nats on review (`0.001566` nats overall). [Benchmark samples](benchmarks/flash-next-vulkan-strata-2026-12-17.csv)
+
 ## RTX 5090 comparison, December 10, 2026
 
 Qwen3.8-Flash-Next UD-Q4_K_XL ran on one RTX 5090 with 32 GB of VRAM, 253.7 GiB of OS-visible RAM
@@ -27,7 +58,7 @@ the PLE table in RAM. The file-cache state was uncontrolled.
 Both engines generated the same 16-token lookup answer and 80-token review answer in every run.
 Visible decode excludes the final stop token. Prompt plus decode uses engine timing after startup.
 Vulkan's lookup transferred 106.7 GiB of expert weights, down from 119.4 GiB. Review still transferred
-179.1 GiB and spent 0.06�0.10 s waiting for those transfers. The per-run data include the prompt ID hashes,
+179.1 GiB and spent 0.06–0.10 s waiting for those transfers. The per-run data include the prompt ID hashes,
 timings, free RAM and working sets. [Benchmark samples](benchmarks/flash-next-vulkan-strata-2026-12-10.csv)
 
 A separate teacher-forced comparison against `6cd098b` checked the full vocabulary at 32 positions
@@ -63,7 +94,7 @@ about 71 GiB of additional peak working set in each case. Vulkan reported the sa
 transfers in both modes. Median time waiting for that stream fell from 3.79 s with repacking to 0.20 s
 with the arena. CUDA reported 182.1 GB in both modes and its wait fell from 3.07 s to 0.02 s.
 
-Strata's resident experts ran 2.78× as fast as its mapped GGUF experts at 8K, with similar sampled
+Strata's resident experts ran 2.78Ã— as fast as its mapped GGUF experts at 8K, with similar sampled
 process working sets. Its automatic larger chunk added another 28% with the resident arena. These
 runs compare the engines' data paths on a machine with ample RAM. A machine that evicts mapped
 pages during the prompt needs its own measurement.

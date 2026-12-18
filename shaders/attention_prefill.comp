@@ -20,7 +20,9 @@ layout(push_constant) uniform PC {
 #define C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define ROW gl_CooperativeMatrixLayoutRowMajor
 #define COL gl_CooperativeMatrixLayoutColumnMajor
+#ifndef SELECTED
 shared uvec4 queries[16 * 32];
+#endif
 shared float tile[16 * 64];
 shared uint probs[16 * 32];
 #ifdef SELECTED
@@ -44,21 +46,38 @@ void main() {
 #endif
     for (uint i = tid; i < 16u * 32u; i += 128u) {
 #ifdef SELECTED
-        uint h = kvh * groupHeads + min(i / 32u, groupHeads - 1u);
+        uint row = i / 32u;
+        if (row >= groupHeads) {
+            probs[i] = 0u;
+            gathered[i] = uvec4(0u);
+            continue;
+        }
+        uint h = kvh * groupHeads + row;
         uint qbase = (t0 * pc.heads + h) * 64u + (i % 32u) * 2u;
 #else
         uint qbase = ((t0 + i / 32u) * pc.heads + h) * 64u + (i % 32u) * 2u;
 #endif
         vec4 a = F4(pc.q).v[qbase] * pc.scale, b = F4(pc.q).v[qbase + 1u] * pc.scale;
-        queries[i] = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+        uvec4 packedQ = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+#ifdef SELECTED
+        gathered[i] = packedQ;
+#else
+        queries[i] = packedQ;
+#endif
     }
+#ifdef SELECTED
+    if (tid >= groupHeads && tid < 16u) {
+        rescale[tid] = 1.0;
+        denom[tid] = 1.0;
+    }
+#endif
     float m[4], l[4];
     C outmat[4];
     [[unroll]] for (int i = 0; i < 4; ++i) { m[i] = -1e30; l[i] = 0.0; outmat[i] = C(0.0); }
     barrier();
 #ifdef SELECTED
     A queryTile[16];
-    [[unroll]] for (uint i = 0; i < 16u; ++i) coopMatLoad(queryTile[i], queries, i * 2u, 32u, ROW);
+    [[unroll]] for (uint i = 0; i < 16u; ++i) coopMatLoad(queryTile[i], gathered, i * 2u, 32u, ROW);
 #endif
     for (uint kb = 0; kb < end; kb += 64u) {
 #ifdef SELECTED
@@ -124,6 +143,7 @@ void main() {
         [[unroll]] for (uint i = 0; i < 4u; ++i) {
             uint row = sg + 4u * i;
 #ifdef SELECTED
+            if (row >= groupHeads) break;
             uint limit = end;
 #else
             uint limit = pc.pos + t0 + row + 1u;
@@ -167,6 +187,20 @@ void main() {
         C factor;
         coopMatLoad(factor, rescale, 0u, 0u, COL);
         [[unroll]] for (uint j = 0; j < 4u; ++j) outmat[j] = outmat[j] * factor;
+#ifdef SELECTED
+        if (kb + 64u <= end) {
+            [[unroll]] for (uint k = 0; k < 64u; k += 16u) {
+                A p;
+                coopMatLoad(p, probs, k / 2u, 32u, ROW);
+                [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                    B v;
+                    uint d = (sg * 4u + j) * 16u;
+                    coopMatLoad(v, gathered, k * gatherStride + d / 8u, gatherStride, ROW);
+                    outmat[j] = coopMatMulAdd(p, v, outmat[j]);
+                }
+            }
+        } else
+#endif
         for (uint k = 0; k < 64u && kb + k < end; k += 16u) {
             A p;
             coopMatLoad(p, probs, k / 2u, 32u, ROW);
@@ -197,12 +231,13 @@ void main() {
     [[unroll]] for (uint j = 0; j < 4u; ++j) {
         coopMatStore(outmat[j], tile, sg * 16u, 64u, ROW);
         barrier();
-        for (uint i = tid; i < 16u * 64u; i += 128u) {
-            uint row = i / 64u, d = (i % 64u) / 16u * 64u + j * 16u + i % 16u;
 #ifdef SELECTED
-            if (row >= groupHeads) continue;
+        for (uint i = tid; i < groupHeads * 64u; i += 128u) {
+            uint row = i / 64u, d = (i % 64u) / 16u * 64u + j * 16u + i % 16u;
             uint base = (t0 * pc.heads + kvh * groupHeads + row) * 256u;
 #else
+        for (uint i = tid; i < 16u * 64u; i += 128u) {
+            uint row = i / 64u, d = (i % 64u) / 16u * 64u + j * 16u + i % 16u;
             uint base = ((t0 + row) * pc.heads + h) * 256u;
 #endif
             float gate = F32(pc.gate).v[base * 2u + 256u + d];

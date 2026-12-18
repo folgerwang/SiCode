@@ -397,19 +397,24 @@ public:
     void forward_output(const int* tokens, int n, float* logits, int* winner) {
         check_tokens(tokens, n);
         const bool long_first_prompt = tune_prompt_cache_ && pos_ == 0 && n >= STREAM_MIN;
+        const bool phase_trace = std::getenv("QW_PHASE_TRACE") && std::atoi(std::getenv("QW_PHASE_TRACE")) != 0 && n >= STREAM_MIN;
+        const auto pt_start = phase_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // Reserve the growing K/V cache before lending the remaining VRAM to a streamed prompt.
         const int kv_needed = pos_ + n + (draft_ && pos_ + n < max_ctx_);
         if (kv_needed > kv_cap_) {
             if (filling_) fills_landed();
             ensure_kv(kv_needed);
         }
+        const auto pt_after_kv = phase_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        double pt_prep_s = 0, pt_chunk_s = 0, pt_mtp_s = 0;
         for (int done = 0; done < n;) {
             const int rem = n - done, p0 = pos_;
             bool stream = stream_min_ > 0 && rem >= stream_min_;
-            // Use 8K blocks on long Vulkan passes, but finish in one pass when at most 12K remain.
-            const int auto_chunk = rem <= 12288 ? rem : 8192;
+            // With zero-allocation cache leasing, run prompts up to lease_cap_ in one streamed pass.
+            const int auto_chunk = lease_cap_ >= 16384 ? std::min(NMAX, lease_cap_) : (rem <= 12288 ? rem : 8192);
             const int limit = stream_chunk_ ? stream_chunk_ : auto_chunk;
             int m = std::min(stream ? limit : NSMALL, rem);
+            const auto pt0 = phase_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (stream) {  // the largest chunk whose buffers the expert cache can lend
                 // Untiled experts use one Y workgroup per NT rows, rounded up per expert.
                 if (c_.moe_inter % 64 && c_.top_k > 0)
@@ -422,12 +427,20 @@ public:
                 if (!stream) m = std::min(NSMALL, rem);
                 else if (cap < m) m = stream_batch(rem, cap);
             }
+            const auto pt1 = phase_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (stream && std::getenv("QW_PROFILE"))
                 std::fprintf(stderr, "[vulkan] streamed prompt chunk: %d tokens at position %d\n", m, p0);
             forward_chunk(tokens + done, m, done + m == n ? logits : nullptr, false, stream, done + m == n ? winner : nullptr);
+            const auto pt2 = phase_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (draft_) {  // keep the draft block's KV cache in step
                 for (int o = 0; o < m; o += NSMALL)
                     mtp_run(tokens + done + o, std::min(NSMALL, m - o), p0 + o, true, 0, o);
+            }
+            const auto pt3 = phase_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (phase_trace) {
+                pt_prep_s += std::chrono::duration<double>(pt1 - pt0).count();
+                pt_chunk_s += std::chrono::duration<double>(pt2 - pt1).count();
+                pt_mtp_s += std::chrono::duration<double>(pt3 - pt2).count();
             }
             done += m;
         }
@@ -437,7 +450,19 @@ public:
             for (auto& count : recent_) count = std::min(count, 4u);
             prefer_window_reuse_ = true;
         }
+        const auto pt_before_back = phase_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (stream_[0] || stream_[1] || acts_cap_ > NSMALL) stream_give_back();
+        if (phase_trace) {
+            const auto pt_end = std::chrono::steady_clock::now();
+            auto ms = [](auto d) { return 1000.0 * std::chrono::duration<double>(d).count(); };
+            std::fprintf(stderr,
+                         "[phase] n=%d total=%.1fms | kv_grow=%.1fms prep=%.1fms (host=%.1fms acts=%.1fms stream_buf=%.1fms) "
+                         "chunk=%.1fms mtp=%.1fms give_back=%.1fms (free_acts=%.1fms realloc=%.1fms copy=%.1fms)\n",
+                         n, ms(pt_end - pt_start), ms(pt_after_kv - pt_start), 1000.0 * pt_prep_s,
+                         1000.0 * pt_host_res_, 1000.0 * pt_acts_alloc_, 1000.0 * pt_stream_alloc_,
+                         1000.0 * pt_chunk_s, 1000.0 * pt_mtp_s, ms(pt_end - pt_before_back),
+                         1000.0 * pt_gb_free_, 1000.0 * pt_gb_realloc_, 1000.0 * pt_gb_copy_);
+        }
     }
 
     // ---- speculative decoding with the MTP draft block ----------------------------------------------------
@@ -609,6 +634,7 @@ private:
     // read a mixer's logits and write the next one's. QW_HC_FUSE=0 keeps the separate hyper-connection steps.
     Ptr inj2_, inj_cur_;
     bool inj_parts_ = false;                  // inj_cur_ holds per-stream parts [t][s][j] (written by q4_hc_step)
+    bool all_inject_f32_ = false;
     bool hc_fuse_ = !(std::getenv("QW_HC_FUSE") && std::atoi(std::getenv("QW_HC_FUSE")) == 0);
     Ptr x_, xnorm_, gate_, lo_, inj_, xn_, mix_, qkv_, z_, a_, b_, core_, qg_, kb_, vb_, qo_, att_, part_, sact_, sy_, sgate_, act_, ey_, cy16_;
     Ptr rlogits_, selw_, comb_, sel_, logits_, emb_, pkey_, pval_, pgated_, ppad_, xq_, xs_;
@@ -628,8 +654,12 @@ private:
     Buf* hemb_ = nullptr;   // PLE n-gram embeddings of the current chunk
     Buf* hsel_ = nullptr;   // selected expert ids of the current layer, [host_cap_ * top_k]
     Buf* hlog_ = nullptr;   // final logits
-    Buf* hqsa_ = nullptr;   // block inputs of the QSA layers, [qsa slot][host_cap_][hidden] (GPU -> CPU)
+    Buf* hqsa_ = nullptr;   // block inputs or projected keys of the QSA layers (GPU -> CPU)
     Buf* hmask_ = nullptr;  // QSA selection bitmask, [host_cap_][mask_words] (CPU -> GPU)
+    VkDeviceSize qsa_layer_stride_ = 0, hqsa_query_off_ = 0;
+    bool qsa_all_idx_k_ = false;
+    int qsa_min_cr_ = 1;
+    bool trunk_broadcast_ = false;
 
     // experts
     struct Slot { Buf* buf = nullptr; VkDeviceSize off = 0; int key = -1; uint64_t tick = 0; };
@@ -664,6 +694,7 @@ private:
     std::vector<uint8_t> fresh_;              // per key: filled in this pass, upload not known to be finished
     std::vector<int> fill_keys_;              // the keys with fresh_ set
     bool filling_ = false;                    // cache fills are being repacked or uploaded (copy engine)
+    bool arena_fill_ = false;                 // fills are direct async copies from xarena_ (no staging conflict)
     std::future<void> fill_job_;              // the repack; valid until the upload has been started
     std::atomic<bool> fill_repacked_{false};
     bool window_timing_ = std::getenv("QW_WINDOW_TIMING") && std::atoi(std::getenv("QW_WINDOW_TIMING")) != 0;
@@ -677,6 +708,12 @@ private:
     // every layer streamed into one of two VRAM regions a layer ahead of the trunk.
     int stream_min_ = STREAM_MIN, stream_chunk_ = 0, stream_threads_ = 12;
     Buf* acts_ = nullptr;                        // the activations, sized for acts_cap_ tokens
+    Buf* small_acts_ = nullptr;                  // persistent NSMALL activations preserved during a leased prompt
+    Buf* lease_acts_ = nullptr;                  // tail expert-cache buffer leased in-place for prompt activations
+    Buf* lease_stream_[2] = {nullptr, nullptr};  // tail expert-cache buffers leased in-place for streamed experts
+    int lease_cls_ = -1, lease_cap_ = 0;
+    bool leased_ = false;
+    std::vector<Slot> leased_slots_;
     int acts_cap_ = 0, host_cap_ = 0;
     Buf* stream_[2] = {nullptr, nullptr};        // VRAM regions, layer l uses stream_[l & 1]
     Buf* sstage_[2] = {nullptr, nullptr};        // their staging buffers (host), without the arena
@@ -853,6 +890,18 @@ private:
             g.sh_gate = up_dense(W.sh_gate, !sq8); g.sh_up = up_dense(W.sh_up, !sq8); g.sh_down = up_dense(W.sh_down);
             L_.push_back(g);
         }
+        qsa_all_idx_k_ = nq > 0;
+        qsa_min_cr_ = INT_MAX;
+        all_inject_f32_ = true;
+        for (size_t l = 0; l < L_.size(); l++) {
+            if ((L_[l].hc_attn.has_inject && L_[l].hc_attn.inject.q8) ||
+                (L_[l].hc_ffn.has_inject && L_[l].hc_ffn.inject.q8))
+                all_inject_f32_ = false;
+            if (qsa_slot_[l] < 0) continue;
+            if (L_[l].idx_k.rows == 0 || L_[l].idx_q.rows == 0) qsa_all_idx_k_ = false;
+            qsa_min_cr_ = std::min(qsa_min_cr_, std::max(1, w_.layers[l].compress));
+        }
+        if (qsa_min_cr_ == INT_MAX) qsa_min_cr_ = 1;
         // rope table [max_ctx][rope_dim/2] of (cos, sin), computed like the CPU path
         const int half = c_.rope_dim / 2;
         std::vector<float> rope((size_t)max_ctx_ * c_.rope_dim);
@@ -913,6 +962,8 @@ private:
         }
         if (kv_bits_ != 16 && !paged_kv_) throw std::runtime_error("quantized KV requires paged Vulkan KV");
         if (kpages) kv_resident_tokens_ = std::max(1, std::atoi(kpages));
+        else if (paged_kv_ && kv_bits_ <= 8 && sys_free0_ >= (24ull << 30))
+            kv_resident_tokens_ = std::min(max_ctx_, 32768);
         if (paged_kv_) {
             const int head_bytes = kv_bits_ == 16 ? c_.head_dim * 2 : (c_.head_dim / 32) * (1 + kv_bits_) * 4;
             const VkDeviceSize tok_bytes = (VkDeviceSize)c_.n_kv_heads * head_bytes;
@@ -976,7 +1027,9 @@ private:
         }
         hcy_ = gpu_.create((VkDeviceSize)NSMALL * TK * H * 2, Mem::HostUpload);
         hlog_ = gpu_.create((VkDeviceSize)std::max(c_.vocab, 3) * 4 * (draft_ + 1), Mem::HostRead);
-        if (!reserve_prompt_host(std::min(8192, max_ctx_)) && !reserve_prompt_host(std::min(NSMALL, max_ctx_)))
+        if (!reserve_prompt_host(std::min(NMAX, max_ctx_)) &&
+            !reserve_prompt_host(std::min(8192, max_ctx_)) &&
+            !reserve_prompt_host(std::min(NSMALL, max_ctx_)))
             throw std::runtime_error("could not allocate host buffers for prompt processing");
     }
 
@@ -987,13 +1040,24 @@ private:
         const VkDeviceSize n = cap, h = c_.hidden, ne = n * c_.top_k;
         const VkDeviceSize toks = align256(ne * sizeof(ExpertEntry)), comb = align256(toks + ne * 4);
         const size_t layers = std::count_if(qsa_slot_.begin(), qsa_slot_.end(), [](int slot) { return slot >= 0; });
+        VkDeviceSize per_qsa = align256(std::max<VkDeviceSize>(n * h * 4, 256));
+        VkDeviceSize query_tail = 0;
+        if (qsa_all_idx_k_) {
+            const VkDeviceSize max_blocks = (VkDeviceSize)(max_ctx_ / std::max(1, qsa_min_cr_) + 2);
+            per_qsa = align256(std::max<VkDeviceSize>({(n + max_blocks) * c_.idx_dim * 4,
+                                                       (VkDeviceSize)GEMM_MIN * h * 4, 256}));
+            query_tail = align256(std::max<VkDeviceSize>(n * c_.idx_dim * std::max(1, c_.idx_heads) * 4, 256));
+        }
+        const VkDeviceSize hqsa_bytes = std::max<VkDeviceSize>(layers * per_qsa + query_tail, 256);
         struct Request { Buf*& slot; VkDeviceSize size; Mem kind; Buf* next = nullptr; };
         Request requests[] = {
-            {hx_, std::max(n * h, std::min<VkDeviceSize>(n, NT) * c_.hc_dim()) * 4, Mem::HostUpload}, {hemb_, n * h * 4, Mem::HostUpload},
-            {hsel_, ne * 4, Mem::HostRead}, {hxn_, n * h * 4, Mem::HostRead},
+            {hx_, std::max(n * h, std::min<VkDeviceSize>(n, NT) * c_.hc_dim()) * 4, Mem::HostUpload},
+            {hemb_, ple_hist_ ? n * h * 4 : 256, Mem::HostUpload},
+            {hsel_, ne * 4, Mem::HostRead},
+            {hxn_, std::max<VkDeviceSize>(std::min<VkDeviceSize>(n, NSMALL) * h * 4, 256), Mem::HostRead},
             {htab_, comb + ne * 4, Mem::HostUpload},
-            {hqsa_, std::max<VkDeviceSize>(layers * n * h * 4, 256), Mem::HostRead},
-            {hmask_, n * mask_words_ * 4, Mem::HostUpload}
+            {hqsa_, hqsa_bytes, Mem::HostRead},
+            {hmask_, std::max<VkDeviceSize>(n * mask_words_ * 4, 256), Mem::HostUpload}
         };
         for (auto& request : requests) {
             if (request.size > gpu_.max_buffer_size()) return false;
@@ -1011,6 +1075,8 @@ private:
         }
         htab_toks_ = toks;
         htab_comb_ = comb;
+        qsa_layer_stride_ = per_qsa;
+        hqsa_query_off_ = query_tail ? layers * per_qsa : 0;
         host_cap_ = cap;
         return true;
     }
@@ -1095,7 +1161,7 @@ private:
     // (Re)allocates the activations; nothing may be recorded or running, and their contents are lost. The
     // VRAM comes out of the expert cache when the card has none left.
     void alloc_acts(int cap) {
-        if (acts_) gpu_.destroy(acts_);
+        if (acts_ && acts_ != lease_acts_ && acts_ != small_acts_) gpu_.destroy(acts_);
         acts_ = nullptr;
         const VkDeviceSize need = layout_acts(nullptr, cap);
         while (vram_left() < need && release_expert_chunk()) {}
@@ -1104,6 +1170,27 @@ private:
         layout_acts(acts_, cap);
         acts_cap_ = cap;
         qx_valid_ = false;
+    }
+
+    void unlease_buffers() {
+        if (!leased_) return;
+        stream_[0] = stream_[1] = nullptr;
+        if (small_acts_) {
+            acts_ = small_acts_;
+            small_acts_ = nullptr;
+            layout_acts(acts_, NSMALL);
+            acts_cap_ = NSMALL;
+            qx_valid_ = false;
+        }
+        auto& pool = slots_[lease_cls_];
+        while (!leased_slots_.empty()) {
+            Slot sl = leased_slots_.back();
+            leased_slots_.pop_back();
+            sl.key = -1;
+            sl.tick = 0;
+            pool.push_back(sl);
+        }
+        leased_ = false;
     }
 
     // ---- long prompts: experts streamed to the card ---------------------------------------------
@@ -1116,10 +1203,46 @@ private:
     // little meanwhile) and goes back when the prompt has been read.
     bool stream_prepare(int cap) {
         if (stream_[0] && stream_[1] && acts_cap_ >= cap) return true;
+        if (filling_) fills_landed();
+        if (leased_ && acts_cap_ < cap) unlease_buffers();
         VkDeviceSize ss = 0, cache = 0;
         for (int l = 0; l < c_.n_layers; l++) ss = std::max(ss, L_[l].slot_size);
-        for (size_t k = 0; k < slots_.size(); k++) cache += slots_[k].size() * cls_size_[k];
         const VkDeviceSize region = ss * c_.n_experts;
+        if (!leased_ && lease_acts_ && lease_stream_[0] && lease_stream_[1] && cap <= lease_cap_) {
+            const auto th0 = std::chrono::steady_clock::now();
+            if (!reserve_prompt_host(cap)) return false;
+            if (xarena_.empty()) {
+                for (Buf*& b : sstage_)
+                    if (!b) b = gpu_.create(region, Mem::HostUpload, true);
+                if (!sstage_[0] || !sstage_[1]) return false;
+            }
+            const auto th1 = std::chrono::steady_clock::now();
+            pt_host_res_ += std::chrono::duration<double>(th1 - th0).count();
+            const VkDeviceSize need_acts = layout_acts(nullptr, cap);
+            auto& pool = slots_[lease_cls_];
+            // Leased buffers sit at the tail of slots_[lease_cls_], with lease_acts_ ordered from
+            // highest offset to 0 so popping the suffix [off < need_acts, stream0, stream1] never
+            // shifts the indices of any surviving cached slots.
+            while (!pool.empty()) {
+                const Slot& sl = pool.back();
+                const bool in_stream = sl.buf == lease_stream_[0] || sl.buf == lease_stream_[1];
+                const bool in_acts = sl.buf == lease_acts_ && sl.off < need_acts;
+                if (!in_stream && !in_acts) break;
+                if (sl.key >= 0) where_[sl.key] = {-1, -1};
+                leased_slots_.push_back(sl);
+                pool.pop_back();
+            }
+            small_acts_ = acts_;
+            acts_ = lease_acts_;
+            layout_acts(acts_, cap);
+            acts_cap_ = cap;
+            qx_valid_ = false;
+            stream_[0] = lease_stream_[0];
+            stream_[1] = lease_stream_[1];
+            leased_ = true;
+            return true;
+        }
+        for (size_t k = 0; k < slots_.size(); k++) cache += slots_[k].size() * cls_size_[k];
         VkDeviceSize need = (stream_[0] ? 0 : region) + (stream_[1] ? 0 : region);
         if (acts_cap_ < cap) {
             const VkDeviceSize activation_bytes = layout_acts(nullptr, cap);
@@ -1127,15 +1250,22 @@ private:
             if (activation_bytes > gpu_.max_buffer_size()) return false;
             need += activation_bytes - acts_->size;
         }
+        const auto th0 = std::chrono::steady_clock::now();
         if (need > vram_left() + cache || !reserve_prompt_host(cap)) return false;
+        const auto th1 = std::chrono::steady_clock::now();
+        pt_host_res_ += std::chrono::duration<double>(th1 - th0).count();
         borrowing_ = true;
         if (acts_cap_ < cap) alloc_acts(cap);
+        const auto th2 = std::chrono::steady_clock::now();
+        pt_acts_alloc_ += std::chrono::duration<double>(th2 - th1).count();
         for (Buf*& b : stream_) {
             if (b) continue;
             while (vram_left() < region && release_expert_chunk()) {}
             while (!(b = gpu_.create(region, Mem::Device, true)))
                 if (!release_expert_chunk()) throw std::runtime_error("out of VRAM for the expert stream");
         }
+        const auto th3 = std::chrono::steady_clock::now();
+        pt_stream_alloc_ += std::chrono::duration<double>(th3 - th2).count();
         borrowing_ = false;
         if (xarena_.empty())
             for (Buf*& b : sstage_)
@@ -1328,13 +1458,21 @@ private:
 
     // The prompt has been read: the regions and the large activations go, the cache buffers that were released
     // for them come back and take the hottest experts that are not cached.
+    double pt_host_res_ = 0, pt_acts_alloc_ = 0, pt_stream_alloc_ = 0;
+    double pt_gb_free_ = 0, pt_gb_realloc_ = 0, pt_gb_copy_ = 0;
     void stream_give_back() {
         auto t0 = std::chrono::steady_clock::now();
-        for (Buf*& b : stream_) {
-            if (b) gpu_.destroy(b);
-            b = nullptr;
+        if (leased_) {
+            unlease_buffers();
+        } else {
+            for (Buf*& b : stream_) {
+                if (b) gpu_.destroy(b);
+                b = nullptr;
+            }
+            if (acts_cap_ > NSMALL) alloc_acts(NSMALL);
         }
-        if (acts_cap_ > NSMALL) alloc_acts(NSMALL);
+        const auto tg1 = std::chrono::steady_clock::now();
+        pt_gb_free_ += std::chrono::duration<double>(tg1 - t0).count();
         for (auto [k, cnt] : borrowed_) {
             const VkDeviceSize size = cnt * cls_size_[k];
             if (vram_left() < size) continue;
@@ -1343,6 +1481,8 @@ private:
             for (size_t i = 0; i < cnt; i++) slots_[k].push_back({b, i * cls_size_[k], -1, 0});
         }
         borrowed_.clear();
+        const auto tg2 = std::chrono::steady_clock::now();
+        pt_gb_realloc_ += std::chrono::duration<double>(tg2 - tg1).count();
         std::vector<std::pair<int, int>> todo;  // (key, slot)
         for (size_t k = 0; k < slots_.size(); k++) {
             std::vector<int> empty, cand;
@@ -1351,9 +1491,11 @@ private:
             if (empty.empty()) continue;
             for (int key = 0; key < (int)n_keys(); key++)
                 if (L_[key / c_.n_experts].cls == (int)k && where_[key].first < 0) cand.push_back(key);
-            // Prime the hottest half on the 5090. Decode can promote the experts it actually
-            // selects into the other slots directly from the shared host arena.
-            const size_t eager = tune_5090_prompt_ && xscratch_ && xdirect_frac_ > 0 ? (empty.size() + 1) / 2 : empty.size();
+            // Prime the hottest subset on the 5090 so async copy-engine refill completes
+            // without contesting PCIe during initial decode; remaining empty slots promote on demand.
+            const size_t eager = (tune_5090_prompt_ && xscratch_ && xdirect_frac_ > 0)
+                                     ? std::min<size_t>((empty.size() + 3) / 4, 896)
+                                     : empty.size();
             const size_t nf = std::min(eager, cand.size());
             std::partial_sort(cand.begin(), cand.begin() + nf, cand.end(), [&](int a, int b) {
                 if (heat(a) != heat(b)) return heat(a) > heat(b);
@@ -1367,16 +1509,34 @@ private:
         }
         if (!xarena_.empty() && !todo.empty()) {
             std::sort(todo.begin(), todo.end());
-            gpu_.begin();
-            for (auto [key, slot] : todo) {
-                const int l = key / c_.n_experts;
-                const Slot& sl = slots_[where_[key].first][slot];
-                gpu_.copy(xarena_[l], (VkDeviceSize)(key % c_.n_experts) * L_[l].slot_size, sl.buf, sl.off, L_[l].slot_size);
+            if (gpu_.copy_engine() && !filling_) {
+                std::vector<Gpu::CopyOp> ops;
+                ops.reserve(todo.size());
+                for (auto [key, slot] : todo) {
+                    const int l = key / c_.n_experts;
+                    const Slot& sl = slots_[where_[key].first][slot];
+                    ops.push_back({xarena_[l], sl.buf,
+                                   VkBufferCopy{(VkDeviceSize)(key % c_.n_experts) * L_[l].slot_size, sl.off, L_[l].slot_size}});
+                    fresh_[key] = 1;
+                    fill_keys_.push_back(key);
+                }
+                gpu_.async_copies_multi(ops);
+                filling_ = true;
+                arena_fill_ = true;
+            } else {
+                gpu_.begin();
+                for (auto [key, slot] : todo) {
+                    const int l = key / c_.n_experts;
+                    const Slot& sl = slots_[where_[key].first][slot];
+                    gpu_.copy(xarena_[l], (VkDeviceSize)(key % c_.n_experts) * L_[l].slot_size, sl.buf, sl.off, L_[l].slot_size);
+                }
+                gpu_.barrier();
+                gpu_.submit_wait();
             }
-            gpu_.barrier();
-            gpu_.submit_wait();
             todo.clear();
         }
+        const auto tg3 = std::chrono::steady_clock::now();
+        pt_gb_copy_ += std::chrono::duration<double>(tg3 - tg2).count();
         // repacked on all threads straight into a staging buffer, a buffer's worth at a time
         Buf* st = sstage_[0];
         for (size_t i = 0; st && i < todo.size();) {
@@ -1456,6 +1616,11 @@ private:
             if (slots_[i].size() > slots_[k].size()) k = i;
         if (slots_.empty() || slots_[k].empty()) return false;
         Buf* b = slots_[k].back().buf;
+        if (b == lease_acts_ || b == lease_stream_[0] || b == lease_stream_[1]) {
+            lease_acts_ = lease_stream_[0] = lease_stream_[1] = nullptr;
+            lease_cap_ = 0;
+            lease_cls_ = -1;
+        }
         size_t cnt = 0;
         while (!slots_[k].empty() && slots_[k].back().buf == b) {
             if (slots_[k].back().key >= 0) where_[slots_[k].back().key] = {-1, -1};
@@ -1779,21 +1944,77 @@ private:
             }
         }
         slots_.resize(nc);
+        std::vector<size_t> wants(nc, 0);
+        size_t dom_k = 0;
+        for (size_t k = 0; k < nc; k++) {
+            const double share = (double)(cls_size_[k] * cls_keys[k]) / (double)total;
+            wants[k] = profiled_slots.empty() ? std::min<size_t>(cls_keys[k], (size_t)(budget * share / cls_size_[k]))
+                                              : profiled_slots[k];
+            if (wants[k] * cls_size_[k] > wants[dom_k] * cls_size_[dom_k]) dom_k = k;
+        }
+        VkDeviceSize max_ss = 0;
+        for (int l = 0; l < c_.n_layers; l++) max_ss = std::max(max_ss, L_[l].slot_size);
+        const VkDeviceSize region = max_ss * c_.n_experts;
         size_t n_slots = 0;
         VkDeviceSize slot_bytes = 0;
         for (size_t k = 0; k < nc; k++) {
-            const double share = (double)(cls_size_[k] * cls_keys[k]) / (double)total;
-            const size_t want = profiled_slots.empty() ? std::min<size_t>(cls_keys[k], (size_t)(budget * share / cls_size_[k]))
-                                                       : profiled_slots[k];
-            const size_t per_chunk = CHUNK / cls_size_[k];
-            while (slots_[k].size() < want) {
-                const size_t cnt = std::min(per_chunk, want - slots_[k].size());
-                Buf* b = gpu_.create(cnt * cls_size_[k], Mem::Device, true);
+            const size_t want = wants[k];
+            const VkDeviceSize cs = cls_size_[k];
+            size_t regular_want = want;
+            int chosen_cap = 0;
+            size_t s_stream = 0, s_acts = 0;
+            if (k == dom_k && gpu_.copy_engine() && region <= gpu_.max_buffer_size()) {
+                s_stream = (size_t)((region + cs - 1) / cs);
+                const int max_try = (std::min(NMAX, max_ctx_) + NSMALL - 1) / NSMALL * NSMALL;
+                for (int c_try = max_try; c_try >= 4096; c_try -= NSMALL) {
+                    const VkDeviceSize ab = layout_acts(nullptr, c_try);
+                    layout_acts(acts_, acts_cap_);
+                    if (ab > gpu_.max_buffer_size()) continue;
+                    const size_t sa = (size_t)((ab + cs - 1) / cs);
+                    if (2 * s_stream + sa <= want) {
+                        chosen_cap = c_try;
+                        s_acts = sa;
+                        regular_want = want - 2 * s_stream - s_acts;
+                        break;
+                    }
+                }
+            }
+            const size_t per_chunk = std::max<size_t>(1, CHUNK / cs);
+            while (slots_[k].size() < regular_want) {
+                const size_t cnt = std::min(per_chunk, regular_want - slots_[k].size());
+                Buf* b = gpu_.create(cnt * cs, Mem::Device, true);
                 if (!b) break;
-                for (size_t i = 0; i < cnt; i++) slots_[k].push_back({b, i * cls_size_[k], -1, 0});
+                for (size_t i = 0; i < cnt; i++) slots_[k].push_back({b, i * cs, -1, 0});
+            }
+            if (chosen_cap > 0 && slots_[k].size() == regular_want) {
+                Buf* ba = gpu_.create(s_acts * cs, Mem::Device, true);
+                Buf* bs0 = ba ? gpu_.create(s_stream * cs, Mem::Device, true) : nullptr;
+                Buf* bs1 = bs0 ? gpu_.create(s_stream * cs, Mem::Device, true) : nullptr;
+                if (ba && bs0 && bs1) {
+                    // Store lease_acts_ slots from highest offset down to 0 so leasing [0, need_acts)
+                    // pops a contiguous suffix at the end of slots_[k] without shifting surviving slot indices.
+                    for (size_t i = s_acts; i-- > 0;) slots_[k].push_back({ba, i * cs, -1, 0});
+                    for (size_t i = 0; i < s_stream; i++) slots_[k].push_back({bs0, i * cs, -1, 0});
+                    for (size_t i = 0; i < s_stream; i++) slots_[k].push_back({bs1, i * cs, -1, 0});
+                    lease_acts_ = ba;
+                    lease_stream_[0] = bs0;
+                    lease_stream_[1] = bs1;
+                    lease_cls_ = (int)k;
+                    lease_cap_ = chosen_cap;
+                } else {
+                    if (bs1) gpu_.destroy(bs1);
+                    if (bs0) gpu_.destroy(bs0);
+                    if (ba) gpu_.destroy(ba);
+                    while (slots_[k].size() < want) {
+                        const size_t cnt = std::min(per_chunk, want - slots_[k].size());
+                        Buf* b = gpu_.create(cnt * cs, Mem::Device, true);
+                        if (!b) break;
+                        for (size_t i = 0; i < cnt; i++) slots_[k].push_back({b, i * cs, -1, 0});
+                    }
+                }
             }
             n_slots += slots_[k].size();
-            slot_bytes += slots_[k].size() * cls_size_[k];
+            slot_bytes += slots_[k].size() * cs;
         }
         where_.assign(n_keys(), {-1, -1});
         fresh_.assign(n_keys(), 0);
@@ -1965,21 +2186,24 @@ private:
         qx_valid_ = false;
         const int H = c_.hidden, HC = c_.hc_dim();
         const Ptr inj_in = inj_cur_, inj_out = inj_cur_.addr() == inj_.addr() ? inj2_ : inj_;
-        // decode: the combine, the norm and the injection logits in one dispatch (q4_hc_step)
-        const bool fuse = hc_fuse_ && n < GEMM_MIN && !use_dp4a_ && c_.hc <= 4 && H <= 4096 && !(h.has_inject && h.inject.q8);
+        // Fuse combine + norm + injection logits in one dispatch (q4_hc_step), avoiding the separate hc_inject DRAM pass.
+        const bool fuse = hc_fuse_ && (n < GEMM_MIN || (tune_5090_prompt_ && all_inject_f32_ && n <= 65535)) &&
+                          !use_dp4a_ && c_.hc <= 4 && H <= 4096 && !(h.has_inject && h.inject.q8);
         if (fuse) {
             PcHcStep ps{x, h.norm.addr(), xnorm_.addr(), h.has_inject ? h.inject.w.addr() : 0, inj_out.addr(),
                         combine ? inj_in.addr() : 0, mix_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
             gpu_.dispatch("q4_hc_step", ps, n, c_.hc);
             gpu_.barrier();
             if (h.has_inject) { inj_cur_ = inj_out; inj_parts_ = true; }
-            mat(h.down, xnorm_.addr(), lo_.addr(), n, HC, 1, 1.0f / c_.hc, "hc_down");
+            prompt_projection(h.down, xnorm_.addr(), lo_.addr(), n, "hc_down", 0, 1.0f / c_.hc);
             gpu_.barrier();
             qx_valid_ = false;
-            mat(h.up, lo_.addr(), gate_.addr(), n, c_.hc_rank, 0, 0, "hc_up");
-            gpu_.barrier();
-            PcHc pm{xnorm_.addr(), gate_.addr(), xn_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
-            gpu_.dispatch("q4_hc_mix", pm, groups(H, 256), n);
+            if (!prompt_hc_up_mix(h.up, lo_.addr(), xnorm_.addr(), xn_.addr(), n)) {
+                prompt_projection(h.up, lo_.addr(), gate_.addr(), n, "hc_up");
+                gpu_.barrier();
+                PcHc pm{xnorm_.addr(), gate_.addr(), xn_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
+                gpu_.dispatch("q4_hc_mix", pm, groups(H / 4, 256), n);
+            }
             gpu_.barrier();
             qx_valid_ = false;
             return;
@@ -2003,10 +2227,12 @@ private:
         }
         gpu_.barrier();
         qx_valid_ = false;
-        prompt_projection(h.up, lo_.addr(), gate_.addr(), n, "hc_up");
-        gpu_.barrier();
-        PcHc pm{xnorm_.addr(), gate_.addr(), xn_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
-        gpu_.dispatch("q4_hc_mix", pm, groups(H, 256), n);
+        if (!prompt_hc_up_mix(h.up, lo_.addr(), xnorm_.addr(), xn_.addr(), n)) {
+            prompt_projection(h.up, lo_.addr(), gate_.addr(), n, "hc_up");
+            gpu_.barrier();
+            PcHc pm{xnorm_.addr(), gate_.addr(), xn_.addr(), (uint32_t)H, (uint32_t)c_.hc, c_.rms_eps};
+            gpu_.dispatch("q4_hc_mix", pm, groups(H / 4, 256), n);
+        }
         gpu_.barrier();
         qx_valid_ = false;
     }
@@ -2071,6 +2297,33 @@ private:
         else mat(m, x, y, n, m.cols, silu_scale != 0, silu_scale, label);
     }
 
+    bool prompt_hc_up_mix(const GM& m, uint64_t lo, uint64_t xnorm, uint64_t out, int n) {
+        const int H = c_.hidden;
+        const uint64_t wbytes = (uint64_t)m.rows * m.cols * 2;
+        const uint64_t xbytes = (uint64_t)((n + 15) / 16 * 16) * m.cols * 2;
+        if (!tune_5090_prompt_ || !direct_dense_ || c_.hc != 4 || H % 32 != 0 || m.rows != 4 * H ||
+            m.q6k || !gpu_.coop() || n < 512 || m.cols % 32 != 0 ||
+            wbytes > (uint64_t)acts_cap_ * c_.top_k * c_.hidden * 4 ||
+            xbytes > (uint64_t)acts_cap_ * c_.top_k * c_.moe_inter * 4)
+            return false;
+        if (out == qx_x_) qx_valid_ = false;
+        struct Pack { uint64_t src, scales, dst; uint32_t rows, cols, stride; };
+        uint32_t rows = m.rows, cols = m.cols, tokens = n;
+        gpu_.barrier();
+        gpu_.dispatch(m.q8 ? "dense_tile_pack_q8" : "dense_tile_pack_f32",
+                      Pack{m.w.addr(), m.q8 ? m.s.addr() : 0, ey_.addr(), rows, cols, cols},
+                      groups(cols, 64), groups(rows, 16));
+        gpu_.dispatch("dense_tile_pack_f32",
+                      Pack{lo, 0, act_.addr(), tokens, cols, cols},
+                      groups(cols, 64), groups(tokens, 16));
+        gpu_.barrier();
+        struct ProductMix { uint64_t w, x, y, xnorm; uint32_t rows, cols, n; float silu_scale; };
+        gpu_.dispatch("dense_coop_hc_up_mix",
+                      ProductMix{ey_.addr(), act_.addr(), out, xnorm, rows, cols, tokens, 0.0f},
+                      groups(rows, 128), groups(tokens, 128), 1, "hc_up_mix");
+        return true;
+    }
+
     // snap also stores intermediate states for speculative verification.
     void deltanet(int l, int n, bool snap) {
         const GLayer& g = L_[l];
@@ -2095,7 +2348,8 @@ private:
                     core_.addr(), (uint32_t)n, (uint32_t)c_.conv_dim(), (uint32_t)c_.lin_key_dim(),
                     (uint32_t)c_.lin_v_heads, (uint32_t)(c_.lin_v_heads / c_.lin_k_heads),
                     snap ? rec_snap_->addr + s * rs : 0, (uint32_t)rec_state_->size};
-        const bool prompt = !snap && n >= 512 && (uint64_t)n * c_.conv_dim() <= (uint64_t)acts_cap_ * c_.top_k * H;
+        const bool prompt = !snap && n >= 512 && c_.lin_k_dim == 128 && c_.lin_v_dim == 128 &&
+                            (uint64_t)n * c_.conv_dim() <= (uint64_t)acts_cap_ * c_.top_k * H;
         if (prompt) {
             struct Prepare { uint64_t raw, w, hist, dst, a, b, neg_a, bias; uint32_t n, kh, vh; };
             uint32_t kh = c_.lin_k_heads, vh = c_.lin_v_heads;
@@ -2105,7 +2359,7 @@ private:
             gpu_.copy(qkv_.b, qkv_.off + (VkDeviceSize)(n - 3) * c_.conv_dim() * 4, conv_state_, s * cs, cs);
             struct Rec { uint64_t prepared, a, b, state, out; uint32_t n, kh, vh; };
             gpu_.dispatch("dn_prompt_recurrence", Rec{ey_.addr(), pcd.a, pcd.b, pcd.state, pcd.out, (uint32_t)n, kh, vh},
-                          vh, c_.lin_v_dim / 32);
+                          vh, c_.lin_v_dim / 16);
         } else {
             gpu_.dispatch(snap ? "conv1d_snap" : "conv1d", pcc, groups(c_.conv_dim(), 256));
             gpu_.barrier();
@@ -2122,9 +2376,18 @@ private:
 
     void attention_qkv(const GLayer& g, int s, int n, int pos, VkDeviceSize kv, bool kv_only, VkDeviceSize id_bytes = 0) {
         const int H = c_.hidden;
-        if (!kv_only) prompt_projection(g.q, xn_.addr(), qg_.addr(), n, "attn_q", id_bytes);
-        mat(g.k, xn_.addr(), kb_.addr(), n, H, 0, 0, "attn_k");
-        mat(g.v, xn_.addr(), vb_.addr(), n, H, 0, 0, "attn_v");
+        bool packed = false;
+        if (!kv_only) {
+            if (tune_5090_prompt_) packed = prompt_mat(g.q, xn_.addr(), qg_.addr(), n, "attn_q", false, id_bytes);
+            else mat(g.q, xn_.addr(), qg_.addr(), n, H, 0, 0, "attn_q");
+        }
+        if (tune_5090_prompt_) {
+            packed = prompt_mat(g.k, xn_.addr(), kb_.addr(), n, "attn_k", packed, id_bytes);
+            prompt_mat(g.v, xn_.addr(), vb_.addr(), n, "attn_v", packed, id_bytes);
+        } else {
+            mat(g.k, xn_.addr(), kb_.addr(), n, H, 0, 0, "attn_k");
+            mat(g.v, xn_.addr(), vb_.addr(), n, H, 0, 0, "attn_v");
+        }
         gpu_.barrier();
         if (paged_kv_) {
             const KvLayer& L = kv_layers_[s];
@@ -2145,7 +2408,7 @@ private:
     struct QsaUpdate { int layer; bool projected; };
     void finish_qsa_updates(const std::vector<QsaUpdate>& updates, int n, int pos) {
         for (auto [layer, projected] : updates) {
-            const auto* host = reinterpret_cast<const float*>(hqsa_->map + (size_t)qsa_slot_[layer] * host_cap_ * c_.hidden * 4);
+            const auto* host = reinterpret_cast<const float*>(hqsa_->map + (size_t)qsa_slot_[layer] * qsa_layer_stride_);
             qsa_.update(layer, projected ? nullptr : host, n, pos, projected ? host : nullptr);
         }
     }
@@ -2207,7 +2470,7 @@ private:
         const bool expand = kv_bits_ != 16 && !kv_only && n >= 128 && gpu_.coop() && 2 * fp16_bytes <= scratch_bytes;
         bool masked = false, qkv_started = false, selected_ids = false;
         if (qsa_slot_[l] >= 0) {
-            const VkDeviceSize ho = (VkDeviceSize)qsa_slot_[l] * host_cap_ * H * 4;
+            const VkDeviceSize ho = (VkDeviceSize)qsa_slot_[l] * qsa_layer_stride_;
             const bool select = !kv_only && qsa_.needs_select(l, pos, n);
             const int cr = w_.layers[l].compress, top = qsa_.top_blocks(l);
             const uint64_t padded_blocks = groups((pos + n) / cr, 16) * 16;
@@ -2217,15 +2480,22 @@ private:
                            (uint64_t)n * top <= work && padded_blocks * 128 <= work &&
                            (uint64_t)n * padded_blocks <= cap * c_.top_k * H &&
                            (uint64_t)groups(n, 16) * 16 * 512 <= cap * AD &&
-                           ((uint64_t)n + pos / cr) * 128 <= (uint64_t)host_cap_ * H;
-            const bool projected = (selected_ids || project_qsa_) && select && n >= GEMM_MIN && g.idx_q.rows != 0;
+                           ((uint64_t)n + pos / cr) * c_.idx_dim * 4 <= qsa_layer_stride_;
+            const bool projected = (selected_ids || project_qsa_ || qsa_all_idx_k_) && select && n >= GEMM_MIN &&
+                                   g.idx_q.rows != 0 && g.idx_k.rows != 0;
+            const bool project_k_only = !projected && !select && n >= GEMM_MIN && g.idx_k.rows != 0;
             const size_t key_count = (size_t)n * c_.idx_dim;
+            const VkDeviceSize q_off = hqsa_query_off_ ? hqsa_query_off_ : ho + key_count * 4;
             if (projected) {
                 mat(g.idx_k, xn_.addr(), kb_.addr(), n, H, 0, 0, "indexer_k");
                 mat(g.idx_q, xn_.addr(), qg_.addr(), n, H, 0, 0, "indexer_q");
                 gpu_.barrier();
                 gpu_.copy(kb_.b, kb_.off, hqsa_, ho, key_count * 4);
-                if (!selected_ids) gpu_.copy(qg_.b, qg_.off, hqsa_, ho + key_count * 4, key_count * c_.idx_heads * 4);
+                if (!selected_ids) gpu_.copy(qg_.b, qg_.off, hqsa_, q_off, key_count * c_.idx_heads * 4);
+            } else if (project_k_only) {
+                mat(g.idx_k, xn_.addr(), kb_.addr(), n, H, 0, 0, "indexer_k");
+                gpu_.barrier();
+                gpu_.copy(kb_.b, kb_.off, hqsa_, ho, key_count * 4);
             } else {
                 gpu_.copy(xn_.b, xn_.off, hqsa_, ho, (VkDeviceSize)n * H * 4);
             }
@@ -2248,11 +2518,12 @@ private:
                 // Work in ordinary memory: the mapped buffers are slow to read (the selection reads its
                 // input many times, and building the mask in place reads back write-combined memory).
                 const float* host = reinterpret_cast<const float*>(hqsa_->map + ho);
+                const float* qhost = reinterpret_cast<const float*>(hqsa_->map + q_off);
                 std::vector<std::vector<int>> blocks;
                 qsa_mask_.resize((size_t)n * mask_words_);
                 if (projected) {
                     qsa_.update(l, nullptr, n, pos, host);
-                    qsa_.select(l, nullptr, n, pos, blocks, host + key_count, qsa_mask_.data(), mask_words_);
+                    qsa_.select(l, nullptr, n, pos, blocks, qhost, qsa_mask_.data(), mask_words_);
                 } else {
                     qsa_x_.assign(host, host + (size_t)n * H);
                     qsa_.update(l, qsa_x_.data(), n, pos);
@@ -2262,7 +2533,7 @@ private:
                 t_qsel_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta1).count();
                 masked = true;
             } else {
-                deferred.push_back({l, false});
+                deferred.push_back({l, project_k_only});
             }
         }
         if (paged_kv_) {
@@ -2453,7 +2724,7 @@ private:
         const GLayer& g = L_[l];
         const Q4Layer& W = w_.layers[l];
         const int H = c_.hidden, TK = c_.top_k, E = c_.n_experts, I = c_.moe_inter;
-        mat(g.router, xn_.addr(), rlogits_.addr(), n, H, 0, 0, "router");
+        prompt_projection(g.router, xn_.addr(), rlogits_.addr(), n, "router");
         gpu_.barrier();
         const bool plan = gpu_route_ && !stream_on_ && !xscratch_ && tail_skip_ == 0 &&
                           n <= NT && n * TK <= PLAN_CAP;
@@ -2562,9 +2833,9 @@ private:
             for (size_t i = 0; i < nd; i++) {
                 const int e = xmiss_[i], key = l * E + e;
                 int v = -1;
-                while (vnext_[k] < victims_[k].size()) {  // the coldest slot not used in this pass
+                while (vnext_[k] < victims_[k].size()) {  // the coldest slot not used or uploading in this pass
                     const int c = victims_[k][vnext_[k]];
-                    if (sl[c].tick != tick_) { v = c; break; }
+                    if (sl[c].tick != tick_ && !(sl[c].key >= 0 && fresh_[sl[c].key])) { v = c; break; }
                     vnext_[k]++;
                 }
                 if (v >= 0 && (sl[v].key < 0 || heat(key) >= heat(sl[v].key) + fill_margin())) {
@@ -2648,21 +2919,25 @@ private:
         if (st) stream_wait(l);
         auto tq1 = std::chrono::steady_clock::now();
 
-        // GPU: shared expert + cached routed experts, submitted right away via submit_chain() so they run
-        // in parallel while the CPU computes the uncached experts
+        // GPU: start route/expert PCIe uploads immediately and overlap them with the shared-expert dispatches
+        // before synchronizing transfers right ahead of the routed-expert kernels.
         gpu_.begin();
-        if (packed) {
-            gpu_.copy(htab_, htab_comb_, comb_.b, comb_.off, (VkDeviceSize)n * TK * 4);
-            gpu_.barrier();
-            gpu_.mark("route_table_upload");
-        }
+        if (packed) gpu_.copy(htab_, htab_comb_, comb_.b, comb_.off, (VkDeviceSize)n * TK * 4);
         if (!xcopies_.empty()) {
             for (const XCopy& c : xcopies_) gpu_.copy(xarena_[l], (VkDeviceSize)c.e * g.slot_size, c.dst, c.doff, g.slot_size);
-            gpu_.barrier();
-            gpu_.mark(st ? "prompt_demand_upload" : "decode_expert_upload");
         }
         mat(g.sgate, xn_.addr(), sgate_.addr(), n, H, 0, 0, "shared_gate");
         mat_swiglu(g.sh_gate, g.sh_up, xn_.addr(), sact_.addr(), n);
+        gpu_.compute_barrier();
+        qx_valid_ = false;
+        prompt_projection(g.sh_down, sact_.addr(), sy_.addr(), n, "shared_down");
+        if (packed || !xcopies_.empty()) {
+            gpu_.barrier();
+            if (!xcopies_.empty()) gpu_.mark(st ? "prompt_demand_upload" : "decode_expert_upload");
+            else gpu_.mark("route_table_upload");
+        } else if (ne) {
+            gpu_.compute_barrier();
+        }
         if (ne) {
             const uint64_t tab = plan ? plan_entries_.addr() : htab_->addr;
             const uint64_t tk = plan ? plan_tokens_.addr() : htab_->addr + htab_toks_;
@@ -2670,13 +2945,8 @@ private:
                         (uint32_t)H, (uint32_t)I, 0};
             if (gemm && st && !g.mmq_up.empty()) dispatch_mmq(packed ? g.mmq_up_packed : g.mmq_up, pu, n, ne, packed);
             else gpu_.dispatch((gemm ? g.gemm_up : g.pipe_up).c_str(), pu, groups(I, rpw), ne);
-        }
-        gpu_.barrier();
-        qx_valid_ = false;
-        mat(g.sh_down, sact_.addr(), sy_.addr(), n, c_.shared_inter, 0, 0, "shared_down");
-        if (ne) {
-            const uint64_t tab = plan ? plan_entries_.addr() : htab_->addr;
-            const uint64_t tk = plan ? plan_tokens_.addr() : htab_->addr + htab_toks_;
+            gpu_.compute_barrier();
+            qx_valid_ = false;
             PcExpert pd{tab, tk, act_.addr(), ey_.addr(), g.off_down, g.s_down, 0, 0, (uint32_t)H, (uint32_t)I,
                         (uint32_t)I, (uint32_t)H, 1};
             if (gemm && st && !g.mmq_down.empty()) dispatch_mmq(g.mmq_down, pd, gpu_rows, ne, packed);
@@ -2773,7 +3043,7 @@ private:
         gpu_.barrier();
         PcMoeCombineHc pc{x_addr, inj_cur_.addr(), sgate_.addr(), sy_.addr(), ey_.addr(), cy16_.addr(), comb_.addr(),
                           selw_.addr(), (uint32_t)H, (uint32_t)c_.hc, (uint32_t)TK, gpu_rows, inj_parts_ ? 1u : 0u};
-        gpu_.dispatch("q4_moe_combine_hc", pc, groups(H, 256), n);
+        gpu_.dispatch("q4_moe_combine_hc", pc, groups(H / 4, 256), n);
         gpu_.barrier();
         moe_end_ = std::chrono::steady_clock::now();
     }
@@ -2790,6 +3060,7 @@ private:
         for (int key : fill_keys_) fresh_[key] = 0;
         fill_keys_.clear();
         filling_ = false;
+        arena_fill_ = false;
     }
 
     void forward_chunk(const int* tokens, int n, float* logits, bool spec, bool stream = false, int* winners = nullptr) {
@@ -2797,10 +3068,11 @@ private:
         const bool timed = window_timing_ && n <= NT;
         const auto start = timed ? Clock::now() : Clock::time_point{};
         const double rec = t_rec_, route_wait = t_gpu_, cpu = t_cpu_, emb = t_emb_, tab = t_tab_, sub = t_sub_, tail = t_tail_;
-        if (filling_) fills_landed();
+        if (filling_ && (stream || !arena_fill_ || !pending_.empty() || gpu_.async_done())) fills_landed();
         ensure_kv(pos_ + n);
         const int H = c_.hidden, HC = c_.hc_dim();
         const bool broadcast = n > NT && c_.hc > 1;
+        trunk_broadcast_ = broadcast;
         const int embedding_stride = broadcast ? H : HC;
         float* hx = (float*)hx_->map;
         for (int t = 0; t < n; t++) toks_[pos_ + t] = tokens[t];
@@ -2951,16 +3223,20 @@ private:
     // x_off: the rows are a part of a longer trunk pass, starting at its row x_off.
     void mtp_run(const int* toks, int n, int p0, bool from_trunk, int width = 0, int x_off = 0) {
         const bool commit = width == 0;
-        if (filling_) fills_landed();
+        if (filling_ && (!commit || !arena_fill_ || gpu_.async_done())) fills_landed();
         ensure_kv(std::min(max_ctx_, p0 + n + 1));
         const int H = c_.hidden, HC = c_.hc_dim(), l = c_.n_layers;
         const GLayer& g = L_[l];
-        float* he = (float*)hme_->map;
-        cpu_.parallel_for(n, [&](int64_t b, int64_t e) {
-            for (int64_t t = b; t < e; t++) gq::dequant_row(w_.embed.type, w_.embed.row(toks[t]), H, he + (size_t)t * H);
-        }, 16);
+        const bool reuse_hx = commit && from_trunk && trunk_broadcast_ && (VkDeviceSize)(x_off + n) * H * 4 <= hx_->size;
+        if (!reuse_hx) {
+            float* he = (float*)hme_->map;
+            cpu_.parallel_for(n, [&](int64_t b, int64_t e) {
+                for (int64_t t = b; t < e; t++) gq::dequant_row(w_.embed.type, w_.embed.row(toks[t]), H, he + (size_t)t * H);
+            }, 16);
+        }
         gpu_.begin();
-        gpu_.copy(hme_, 0, memb_.b, memb_.off, (VkDeviceSize)n * H * 4);
+        if (reuse_hx) gpu_.copy(hx_, (VkDeviceSize)x_off * H * 4, memb_.b, memb_.off, (VkDeviceSize)n * H * 4);
+        else gpu_.copy(hme_, 0, memb_.b, memb_.off, (VkDeviceSize)n * H * 4);
         if (from_trunk && x_off > 0) {
             gpu_.copy(x_.b, x_.off + (VkDeviceSize)(x_off - 1) * HC * 4, mh_.b, mh_.off, (VkDeviceSize)n * HC * 4);
         } else if (from_trunk) {
