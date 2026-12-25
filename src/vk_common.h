@@ -18,6 +18,7 @@
 void qw_release_mapped_pages(const void* data, size_t bytes);
 uint64_t qw_system_free_vram(const char* device_name);  // vram_query.cpp: over all processes, 0 = unknown
 uint64_t qw_available_ram();                            // vram_query.cpp: physical RAM free or in the file cache, 0 = unknown
+uint64_t qw_total_ram();                                // vram_query.cpp: total usable physical RAM, 0 = unknown
 
 #define VK_CHECK(x)                                                                                     \
     do {                                                                                                \

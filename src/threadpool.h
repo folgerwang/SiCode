@@ -1,4 +1,5 @@
-// Fixed-size spinning thread pool for low-latency parallel_for (hundreds of dispatches per token).
+// Fixed-size hybrid spin/futex thread pool for low-latency parallel_for (hundreds of dispatches per token)
+// without burning CPU cores during concurrent NVMe I/O or GPU waits.
 #pragma once
 #include <algorithm>
 #include <atomic>
@@ -6,6 +7,15 @@
 #include <functional>
 #include <thread>
 #include <vector>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>
+#define QW_CPU_PAUSE() _mm_pause()
+#elif defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define QW_CPU_PAUSE() _mm_pause()
+#else
+#define QW_CPU_PAUSE() ((void)0)
+#endif
 
 class ThreadPool {
 public:
@@ -16,7 +26,8 @@ public:
     }
     ~ThreadPool() {
         stop_ = true;
-        gen_.fetch_add(1, std::memory_order_release);
+        gen_.fetch_add(1, std::memory_order_seq_cst);
+        gen_.notify_all();
         for (auto& t : workers_) t.join();
     }
     int size() const { return n_; }
@@ -31,9 +42,14 @@ public:
         // Every worker acknowledges every dispatch (even without a chunk), so a late worker can never
         // observe the parameters of a newer dispatch.
         pending_.store(n_ - 1, std::memory_order_relaxed);
-        gen_.fetch_add(1, std::memory_order_release);
+        gen_.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst) > 0) gen_.notify_all();
         run_chunk(0);
-        while (pending_.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+        int spins = 0;
+        while (pending_.load(std::memory_order_acquire) != 0) {
+            if (++spins < 2000) QW_CPU_PAUSE();
+            else std::this_thread::yield();
+        }
     }
 
 private:
@@ -44,12 +60,22 @@ private:
     void worker(int i) {
         uint64_t seen = 0;
         for (;;) {
-            uint64_t g;
-            int spins = 0;
-            while ((g = gen_.load(std::memory_order_acquire)) == seen) {
-                ++spins;
-                if (spins > 2000000) std::this_thread::sleep_for(std::chrono::microseconds(200));
-                else if (spins > 20000) std::this_thread::yield();
+            uint64_t g = gen_.load(std::memory_order_acquire);
+            if (g == seen) {
+                for (int spins = 0; spins < 8000; spins++) {
+                    QW_CPU_PAUSE();
+                    g = gen_.load(std::memory_order_acquire);
+                    if (g != seen) break;
+                }
+                while (g == seen) {
+                    sleeping_.fetch_add(1, std::memory_order_seq_cst);
+                    g = gen_.load(std::memory_order_seq_cst);
+                    if (g == seen) {
+                        gen_.wait(seen, std::memory_order_acquire);
+                        g = gen_.load(std::memory_order_acquire);
+                    }
+                    sleeping_.fetch_sub(1, std::memory_order_acq_rel);
+                }
             }
             seen = g;
             if (stop_) return;
@@ -61,6 +87,7 @@ private:
     std::vector<std::thread> workers_;
     std::atomic<uint64_t> gen_{0};
     std::atomic<int> pending_{0};
+    std::atomic<int> sleeping_{0};
     std::atomic<bool> stop_{false};
     const std::function<void(int64_t, int64_t)>* job_ = nullptr;
     int64_t job_n_ = 0;

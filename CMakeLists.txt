@@ -18,7 +18,9 @@ add_executable(qwen
     src/gguf.cpp
     src/quant.cpp
     src/qwen4.cpp
-    src/qwen4_cpu.cpp)
+    src/qwen4_cpu.cpp
+    src/ds41.cpp
+    src/ds41_cpu.cpp)
 
 if(MSVC)
     target_compile_options(qwen PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/O2 /utf-8 /W3 /bigobj /fp:fast>)
@@ -182,7 +184,56 @@ if(QW_VULKAN)
         "attention_coop_prefill_paged|attention_prefill.comp|-DPAGED_KV"
         "attention_coop_selected_paged|attention_prefill.comp|-DSELECTED -DPAGED_KV"
         "attention_qsa_kv16|attention.comp|-DQSA -DKV16"
-        "attention_qsa_kv16_paged|attention.comp|-DQSA -DKV16 -DPAGED_KV")
+        "attention_qsa_kv16_paged|attention.comp|-DQSA -DKV16 -DPAGED_KV"
+        # deepseek41 (MXFP4 experts, mHC Sinkhorn, Engram, CSA2, MoE)
+        "q4_matmul_q8_swiglu_c10|q4_matmul.comp|-DC_Q8 -DSWIGLU -DSWIGLU_CLAMP=10.0"
+        "ds41_q8_d1|ds41_dense_d1.comp|-DC_Q8"
+        "ds41_q8_wide_d1|ds41_dense_d1.comp|-DC_Q8 -DWIDE"
+        "ds41_q8_grouped_d1|ds41_dense_d1.comp|-DC_Q8 -DGROUPED"
+        "ds41_q8_swiglu_c10_d1|ds41_dense_d1.comp|-DC_Q8 -DSWIGLU -DSWIGLU_CLAMP=10.0"
+        "ds41_f32_wide_d1|ds41_dense_d1.comp|-DC_F32 -DWIDE"
+        "q4_expert_mxfp4_f32|q4_expert_mxfp4_f32.comp|"
+        "q4_expert_mxfp4_f32_d1|q4_expert_mxfp4_f32.comp|-DDECODE_ROWS=1"
+        "q4_expert_mxfp4_f32_swiglu|q4_expert_mxfp4_f32.comp|-DSWIGLU"
+        "q4_expert_mxfp4_f32_swiglu_d1|q4_expert_mxfp4_f32.comp|-DSWIGLU -DDECODE_ROWS=1"
+        "q4_expert_mxfp4_f32_swiglu_c10|q4_expert_mxfp4_f32.comp|-DSWIGLU -DSWIGLU_CLAMP=10.0"
+        "q4_expert_mxfp4_f32_swiglu_c10_d1|q4_expert_mxfp4_f32.comp|-DSWIGLU -DSWIGLU_CLAMP=10.0 -DDECODE_ROWS=1"
+        "q4_matmul_dp4a_d1|q4_matmul_dp4a.comp|-DDECODE_ROWS=1"
+        "q4_matmul_wide_dp4a_d1|q4_matmul_dp4a.comp|-DWIDE -DDECODE_ROWS=1"
+        "q4_matmul_dp4a_grouped|q4_matmul_dp4a.comp|-DGROUPED"
+        "q4_matmul_dp4a_grouped_d1|q4_matmul_dp4a.comp|-DGROUPED -DDECODE_ROWS=1"
+        "q4_matmul_dp4a_swiglu_c10|q4_matmul_dp4a.comp|-DSWIGLU -DSWIGLU_CLAMP=10.0"
+        "q4_matmul_dp4a_swiglu_c10_d1|q4_matmul_dp4a.comp|-DSWIGLU -DSWIGLU_CLAMP=10.0 -DDECODE_ROWS=1"
+        "q4_expert_mxfp4_dp4a|q4_expert_mxfp4_dp4a.comp|"
+        "q4_expert_mxfp4_dp4a_d1|q4_expert_mxfp4_dp4a.comp|-DDECODE_ROWS=1"
+        "q4_expert_mxfp4_dp4a_swiglu|q4_expert_mxfp4_dp4a.comp|-DSWIGLU"
+        "q4_expert_mxfp4_dp4a_swiglu_d1|q4_expert_mxfp4_dp4a.comp|-DSWIGLU -DDECODE_ROWS=1"
+        "q4_expert_mxfp4_dp4a_swiglu_c10|q4_expert_mxfp4_dp4a.comp|-DSWIGLU -DSWIGLU_CLAMP=10.0"
+        "q4_expert_mxfp4_dp4a_swiglu_c10_d1|q4_expert_mxfp4_dp4a.comp|-DSWIGLU -DSWIGLU_CLAMP=10.0 -DDECODE_ROWS=1"
+        "q4_expert_mxfp4|q4_matmul.comp|-DC_MXFP4 -DEXPERT"
+        "q4_expert_mxfp4_swiglu|q4_matmul.comp|-DC_MXFP4 -DEXPERT -DSWIGLU"
+        "q4_expert_mxfp4_swiglu_c10|q4_matmul.comp|-DC_MXFP4 -DEXPERT -DSWIGLU -DSWIGLU_CLAMP=10.0"
+        "mmq_expert_mxfp4|mmq_expert.comp|-DC_MXFP4"
+        "mmq_expert_mxfp4_swiglu|mmq_expert.comp|-DC_MXFP4 -DSWIGLU"
+        "mmq_expert_mxfp4_swiglu_c10|mmq_expert.comp|-DC_MXFP4 -DSWIGLU -DSWIGLU_CLAMP=10.0"
+        "mmq_expert_mxfp4_swiglu_c10_packed|mmq_expert.comp|-DC_MXFP4 -DSWIGLU -DSWIGLU_CLAMP=10.0 -DPACKED_INPUT"
+        "ds41_rmsnorm|ds41_mhc.comp|-DRMSNORM"
+        "ds41_hc_broadcast|ds41_mhc.comp|-DBROADCAST"
+        "ds41_hc_sinkhorn|ds41_mhc.comp|-DSINKHORN"
+        "ds41_hc_pre_norm|ds41_mhc.comp|-DHC_PRE_NORM"
+        "ds41_hc_post|ds41_mhc.comp|-DHC_POST"
+        "ds41_engram_fuse|ds41_mhc.comp|-DENGRAM_FUSE"
+        "ds41_swiglu_clamp|ds41_mhc.comp|-DSWIGLU_CLAMP_OP"
+        "ds41_rope|ds41_csa2.comp|-DROPE"
+        "ds41_win_kv_pack|ds41_csa2.comp|-DWIN_KV_PACK"
+        "ds41_comp_pool|ds41_csa2.comp|-DCOMP_POOL"
+        "ds41_f32_to_f16|ds41_csa2.comp|-DF32_TO_F16"
+        "ds41_indexer_score|ds41_csa2.comp|-DIDX_SCORE"
+        "ds41_indexer_cand|ds41_csa2.comp|-DIDX_CAND"
+        "ds41_indexer_topk|ds41_csa2.comp|-DIDX_TOPK"
+        "ds41_sparse_attn|ds41_csa2.comp|-DSPARSE_ATTN"
+        "ds41_moe_route|ds41_moe.comp|-DROUTE"
+        "ds41_moe_combine|ds41_moe.comp|-DCOMBINE")
     foreach(bits 4 8)
         list(APPEND QW_SHADERS
             "qk_norm_rope_kv${bits}_paged|qk_norm_rope.comp|-DKV_BITS=${bits} -DPAGED_KV"
@@ -213,7 +264,7 @@ if(QW_VULKAN)
         COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/gen
         COMMAND ${CMAKE_COMMAND} -DOUT=${CMAKE_BINARY_DIR}/gen/shaders_spv.h -DLIST=${CMAKE_BINARY_DIR}/spv_list.txt -P ${CMAKE_SOURCE_DIR}/cmake/embed_spv.cmake
         DEPENDS ${spv_files} ${CMAKE_BINARY_DIR}/spv_list.txt ${CMAKE_SOURCE_DIR}/cmake/embed_spv.cmake VERBATIM)
-    target_sources(qwen PRIVATE src/vk_backend.cpp src/qwen4_vk.cpp src/vram_query.cpp ${CMAKE_BINARY_DIR}/gen/shaders_spv.h)
+    target_sources(qwen PRIVATE src/vk_backend.cpp src/qwen4_vk.cpp src/ds41_vk.cpp src/vram_query.cpp ${CMAKE_BINARY_DIR}/gen/shaders_spv.h)
     target_include_directories(qwen PRIVATE ${CMAKE_BINARY_DIR}/gen)
     target_compile_definitions(qwen PRIVATE QW_VULKAN=1)
     target_link_libraries(qwen PRIVATE Vulkan::Vulkan)

@@ -67,12 +67,23 @@ uint64_t qw_available_ram() {
     ms.dwLength = sizeof(ms);
     return GlobalMemoryStatusEx(&ms) ? ms.ullAvailPhys : 0;
 }
+
+// Total usable physical RAM reported by the OS, 0 = unknown.
+uint64_t qw_total_ram() {
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? ms.ullTotalPhys : 0;
+}
 #else
 #include <unistd.h>
 void qw_release_mapped_pages(const void*, size_t) {}
 uint64_t qw_system_free_vram(const char*) { return 0; }
 uint64_t qw_available_ram() {
     const long pages = sysconf(_SC_AVPHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+    return pages > 0 && size > 0 ? (uint64_t)pages * (uint64_t)size : 0;
+}
+uint64_t qw_total_ram() {
+    const long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
     return pages > 0 && size > 0 ? (uint64_t)pages * (uint64_t)size : 0;
 }
 #endif

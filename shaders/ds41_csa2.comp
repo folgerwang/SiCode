@@ -1,0 +1,503 @@
+// DeepSeek-V4.1 CSA2 attention kernels: RoPE, sliding-window KV packing, ratio-2 softmax compressor,
+// two-level Lightning Indexer (score + candidate blocks + radix top-K), and unified sparse attention
+// with attn_sink and fused inverse RoPE + group-major output layout.
+#version 460
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+
+// Order-preserving float -> uint32 mapping (-inf -> 0x00000000, +inf -> 0xFFFFFFFF).
+uint f2ord(float f) {
+    uint u = floatBitsToUint(f);
+    return (u & 0x80000000u) != 0u ? ~u : (u ^ 0x80000000u);
+}
+
+#if defined(ROPE)
+// In-place adjacent-pair RoPE on trailing `rope_dim` elements of [n, n_vecs, dim].
+// cos_sin[pos * half_rd + pair] = vec2(cos, sin). Position of token t is pos0 + t * pos_stride.
+layout(push_constant) uniform PC {
+    uint64_t data, cos_sin;
+    uint n, n_vecs, dim, rope_dim, pos0, pos_stride, inverse;
+} pc;
+void main() {
+    const uint half_rd = pc.rope_dim >> 1u;
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint total = pc.n * pc.n_vecs * half_rd;
+    if (idx >= total) return;
+    const uint pair = idx % half_rd;
+    const uint vh = idx / half_rd;
+    const uint t = vh / pc.n_vecs;
+    const uint pos = pc.pos0 + t * pc.pos_stride;
+    const uint base = vh * pc.dim + (pc.dim - pc.rope_dim) + pair * 2u;
+    F32 X = F32(pc.data);
+    F32 CS = F32(pc.cos_sin);
+    const float a = X.v[base], b = X.v[base + 1u];
+    const float c = CS.v[(pos * half_rd + pair) * 2u];
+    const float s = CS.v[(pos * half_rd + pair) * 2u + 1u];
+    if (pc.inverse == 0u) {
+        X.v[base]      = a * c - b * s;
+        X.v[base + 1u] = a * s + b * c;
+    } else {
+        X.v[base]      = a * c + b * s;
+        X.v[base + 1u] = -a * s + b * c;
+    }
+}
+
+#elif defined(WIN_KV_PACK)
+// Phase 0: builds contiguous FP16 win_buf[n_prev + n, HD] from ring win_cache[win, HD] + FP32 kv_cur[n, HD].
+// Phase 1: updates ring win_cache[(pos0 + t) % win] with the last min(n, win) rows of kv_cur (zero races!).
+layout(push_constant) uniform PC {
+    uint64_t win_cache, kv_cur, win_buf;
+    uint pos0, n, n_prev, win, head_dim, phase;
+} pc;
+void main() {
+    const uint pairs = pc.head_dim >> 1u;
+    const uint idx = gl_GlobalInvocationID.x;
+    U32W WB = U32W(pc.win_buf);
+    U32W WC = U32W(pc.win_cache);
+    if (pc.phase == 0u) {
+        if (idx >= (pc.n_prev + pc.n) * pairs) return;
+        const uint row = idx / pairs, p = idx % pairs;
+        if (row < pc.n_prev) {
+            const uint p_old = pc.pos0 - pc.n_prev + row;
+            const uint slot = p_old % pc.win;
+            WB.v[row * pairs + p] = WC.v[slot * pairs + p];
+        } else {
+            const uint t = row - pc.n_prev;
+            F32 KV = F32(pc.kv_cur + uint64_t(t) * pc.head_dim * 4u);
+            WB.v[row * pairs + p] = packHalf2x16(vec2(KV.v[p * 2u], KV.v[p * 2u + 1u]));
+        }
+    } else {
+        const uint n_upd = min(pc.n, pc.win);
+        if (idx >= n_upd * pairs) return;
+        const uint i = idx / pairs, p = idx % pairs;
+        const uint t = pc.n - n_upd + i;
+        F32 KV = F32(pc.kv_cur + uint64_t(t) * pc.head_dim * 4u);
+        const uint slot = (pc.pos0 + t) % pc.win;
+        WC.v[slot * pairs + p] = packHalf2x16(vec2(KV.v[p * 2u], KV.v[p * 2u + 1u]));
+    }
+}
+
+#elif defined(COMP_POOL)
+// Ratio-2 softmax pooling + RMSNorm across [pos0 .. pos0 + n), carrying odd boundary in partial_kv/sc.
+// Dispatched with gx = max(1, n_new) workgroups (1 WG per newly completed group g = g_start + wg;
+// wg == 0 also saves the trailing odd token into partial_kv/sc if (pos0 + n) is odd!).
+layout(push_constant) uniform PC {
+    uint64_t raw_kv, raw_sc, part_kv, part_sc, norm_w, latents;
+    uint pos0, n, n_new, head_dim;
+    float eps;
+} pc;
+shared float sh[8];
+void main() {
+    const uint wg = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint HD = pc.head_dim;
+
+    if (wg < pc.n_new) {
+        const uint g = (pc.pos0 >> 1u) + wg;
+        const uint p0 = g * 2u;
+        const uint p1 = p0 + 1u;
+        // Token p0 is in partial_kv/sc if p0 < pos0, else in raw_kv[p0 - pos0].
+        F32 K0 = (p0 < pc.pos0) ? F32(pc.part_kv) : F32(pc.raw_kv + uint64_t(p0 - pc.pos0) * HD * 4u);
+        F32 S0 = (p0 < pc.pos0) ? F32(pc.part_sc) : F32(pc.raw_sc + uint64_t(p0 - pc.pos0) * HD * 4u);
+        F32 K1 = F32(pc.raw_kv + uint64_t(p1 - pc.pos0) * HD * 4u);
+        F32 S1 = F32(pc.raw_sc + uint64_t(p1 - pc.pos0) * HD * 4u);
+        F32 OUT = F32(pc.latents + uint64_t(wg) * HD * 4u);
+        F32 NW = F32(pc.norm_w);
+
+        float ss = 0.0;
+        for (uint d = tid; d < HD; d += 256u) {
+            float s0 = S0.v[d], s1 = S1.v[d];
+            float mx = max(s0, s1);
+            float e0 = exp(s0 - mx), e1 = exp(s1 - mx);
+            float v = (K0.v[d] * e0 + K1.v[d] * e1) / (e0 + e1);
+            OUT.v[d] = v;
+            ss += v * v;
+        }
+        ss = subgroupAdd(ss);
+        if (lane == 0u) sh[sg] = ss;
+        barrier();
+        if (sg == 0u) {
+            float tot = subgroupAdd(lane < 8u ? sh[lane] : 0.0);
+            if (lane == 0u) sh[0] = inversesqrt(tot / float(HD) + pc.eps);
+        }
+        barrier();
+        const float inv = sh[0];
+        for (uint d = tid; d < HD; d += 256u) OUT.v[d] = OUT.v[d] * inv * NW.v[d];
+    }
+    // Note: updating partial_kv/sc when (pos0 + n) is odd must happen AFTER reading partial_kv/sc!
+    // We handle that safely in a tiny separate call or only when p0 >= pos0: since wg 0 reads
+    // partial_kv/sc BEFORE the barrier below, wait — wg 0 is the ONLY workgroup that could ever
+    // read partial_kv/sc (only g == pos0/2 when pos0 is odd, which is wg == 0!).
+    // So after a workgroup barrier in wg == 0, saving raw_kv[n - 1] into partial_kv/sc has ZERO race!
+    barrier();
+    if (wg == 0u && (((pc.pos0 + pc.n) & 1u) != 0u)) {
+        F32 Klast = F32(pc.raw_kv + uint64_t(pc.n - 1u) * HD * 4u);
+        F32 Slast = F32(pc.raw_sc + uint64_t(pc.n - 1u) * HD * 4u);
+        F32 PK = F32(pc.part_kv);
+        F32 PS = F32(pc.part_sc);
+        for (uint d = tid; d < HD; d += 256u) {
+            PK.v[d] = Klast.v[d];
+            PS.v[d] = Slast.v[d];
+        }
+    }
+}
+
+#elif defined(F32_TO_F16)
+// Copies FP32 src[n, dim] -> FP16 dst[(dst_row0 .. dst_row0+n), dim].
+layout(push_constant) uniform PC { uint64_t src, dst; uint n, dim, dst_row0; } pc;
+void main() {
+    const uint pairs = pc.dim >> 1u;
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n * pairs) return;
+    const uint r = idx / pairs, p = idx % pairs;
+    F32 S = F32(pc.src + uint64_t(r) * pc.dim * 4u);
+    U32W D = U32W(pc.dst);
+    D.v[(pc.dst_row0 + r) * pairs + p] = packHalf2x16(vec2(S.v[p * 2u], S.v[p * 2u + 1u]));
+}
+
+#elif defined(IDX_SCORE)
+// Computes ordered-uint32 indexer scores[t, c] for t in [0..n), c in [0..n_comp).
+// One workgroup (8 subgroups) per (t, tile of 8 compressed keys c).
+layout(push_constant) uniform PC {
+    uint64_t iq, iw, ik_f16, cand_bits, scores_u32;
+    uint pos0, n, n_comp, ratio, idx_heads, idx_dim, use_cand, cand_bs, cand_words;
+    float iw_scale;
+} pc;
+void main() {
+    const uint t = gl_WorkGroupID.y;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint c = gl_WorkGroupID.x * 8u + sg;
+    if (t >= pc.n || c >= pc.n_comp) return;
+
+    const uint n_vis = (pc.pos0 + t + 1u) / pc.ratio;
+    bool valid = (c < n_vis);
+    if (valid && pc.use_cand != 0u) {
+        const uint bi = c / pc.cand_bs;
+        const uint word = U32(pc.cand_bits).v[t * pc.cand_words + (bi >> 5u)];
+        valid = ((word >> (bi & 31u)) & 1u) != 0u;
+    }
+    if (!valid) {
+        if (lane == 0u) U32W(pc.scores_u32).v[t * pc.n_comp + c] = 0u;  // -inf in f2ord
+        return;
+    }
+
+    const uint ID = pc.idx_dim, IH = pc.idx_heads;
+    const uint pairs = ID >> 1u;
+    U32 IK = U32(pc.ik_f16 + uint64_t(c) * pairs * 4u);
+    F32 IW = F32(pc.iw + uint64_t(t) * IH * 4u);
+    F32 IQ_base = F32(pc.iq + uint64_t(t) * IH * ID * 4u);
+
+    // Load ik[c] into pure registers via compile-time unrolled loop (ID <= 128 -> <= 2 pairs/lane; up to 4 for ID <= 256).
+    vec2 ikr[4];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        uint p = i * 32u + lane;
+        ikr[i] = (p < pairs) ? unpackHalf2x16(IK.v[p]) : vec2(0.0);
+    }
+
+    float tot = 0.0;
+    for (uint h = 0u; h < IH; h++) {
+        const uint qoff = h * ID;
+        float dp = 0.0;
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            uint p = i * 32u + lane;
+            if (p < pairs) dp += IQ_base.v[qoff + p * 2u] * ikr[i].x + IQ_base.v[qoff + p * 2u + 1u] * ikr[i].y;
+        }
+        dp = subgroupAdd(dp);
+        if (dp > 0.0) tot += dp * (IW.v[h] * pc.iw_scale);
+    }
+    if (lane == 0u) U32W(pc.scores_u32).v[t * pc.n_comp + c] = f2ord(tot);
+}
+
+#elif defined(IDX_CAND)
+// Level-1 candidate block selection: one workgroup per query t.
+// Pools block max over cand_bs, pins last_blk = (n_vis-1)/bs to 0xFFFFFFFFu, selects top cand_kb blocks,
+// and writes bitset cand_bits[t, cand_words].
+layout(push_constant) uniform PC {
+    uint64_t scores_u32, cand_bits, blk_scratch;
+    uint pos0, n, n_comp, ratio, cand_bs, cand_kb, n_blk, cand_words;
+} pc;
+shared uint hist[256], thresh, rankLeft;
+void main() {
+    const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    if (t >= pc.n) return;
+    U32 SC = U32(pc.scores_u32 + uint64_t(t) * pc.n_comp * 4u);
+    U32W BMAX = U32W(pc.blk_scratch + uint64_t(t) * pc.n_blk * 4u);
+    U32W CBITS = U32W(pc.cand_bits + uint64_t(t) * pc.cand_words * 4u);
+
+    for (uint w = tid; w < pc.cand_words; w += 256u) CBITS.v[w] = 0u;
+
+    const uint n_vis = (pc.pos0 + t + 1u) / pc.ratio;
+    const uint last_blk = n_vis > 0u ? ((n_vis - 1u) / pc.cand_bs) : 0xFFFFFFFFu;
+    for (uint bi = tid; bi < pc.n_blk; bi += 256u) {
+        uint mx = 0u;
+        uint c0 = bi * pc.cand_bs, c1 = min(pc.n_comp, c0 + pc.cand_bs);
+        for (uint ci = c0; ci < c1; ci++) mx = max(mx, SC.v[ci]);
+        if (bi == last_blk) mx = 0xFFFFFFFFu;
+        BMAX.v[bi] = mx;
+    }
+    barrier();
+
+    if (n_vis == 0u) return;
+    const uint kb = min(pc.cand_kb, pc.n_blk);
+    if (pc.n_blk <= kb) {
+        for (uint bi = tid; bi < pc.n_blk; bi += 256u)
+            if (BMAX.v[bi] > 0u) atomicOr(CBITS.v[bi >> 5u], 1u << (bi & 31u));
+        return;
+    }
+
+    if (tid == 0u) { thresh = 0u; rankLeft = kb; }
+    barrier();
+    uint prefix = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0u;
+        barrier();
+        for (uint bi = tid; bi < pc.n_blk; bi += 256u) {
+            uint s = BMAX.v[bi];
+            if ((s & prefix) == thresh) atomicAdd(hist[(s >> shift) & 255u], 1u);
+        }
+        barrier();
+        if (tid == 0u) {
+            for (int b = 255; b >= 0; --b) {
+                if (rankLeft <= hist[b]) { thresh |= uint(b) << shift; break; }
+                rankLeft -= hist[b];
+            }
+        }
+        prefix |= 255u << shift;
+        barrier();
+    }
+    // Emit strictly-greater blocks, plus the first `rankLeft` equal blocks (in ascending block ID order).
+    // Use shared atomic counter for ties? No: deterministic ascending order via prefix sum over 256 ranges!
+    const uint width = (pc.n_blk + 255u) / 256u;
+    const uint first = tid * width, last = min(first + width, pc.n_blk);
+    uint eq_cnt = 0u;
+    for (uint bi = first; bi < last; bi++) eq_cnt += uint(BMAX.v[bi] == thresh);
+    hist[tid] = eq_cnt;
+    barrier();
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint i = 0u; i < 256u; i++) { uint v = hist[i]; hist[i] = acc; acc += v; }
+    }
+    barrier();
+    uint before = hist[tid];
+    for (uint bi = first; bi < last; bi++) {
+        uint s = BMAX.v[bi];
+        if (s > 0u && (s > thresh || (s == thresh && before++ < rankLeft)))
+            atomicOr(CBITS.v[bi >> 5u], 1u << (bi & 31u));
+    }
+}
+
+#elif defined(IDX_TOPK)
+// Selects top-K compressed indices per query t from ordered-uint32 scores_u32[t, n_comp].
+// Writes topk_idxs[t, K] (int32, -1 for invalid/masked entries).
+layout(push_constant) uniform PC {
+    uint64_t scores_u32, topk_idxs;
+    uint pos0, n, n_comp, ratio, K;
+} pc;
+shared uint hist[256], thresh, rankLeft, aboveBase[256], equalBase[256];
+void main() {
+    const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    if (t >= pc.n || pc.K == 0u) return;
+    U32 SC = U32(pc.scores_u32 + uint64_t(t) * pc.n_comp * 4u);
+    U32W DST = U32W(pc.topk_idxs + uint64_t(t) * pc.K * 4u);
+    const uint n_vis = (pc.pos0 + t + 1u) / pc.ratio;
+
+    if (n_vis == 0u) {
+        for (uint j = tid; j < pc.K; j += 256u) DST.v[j] = 0xFFFFFFFFu;
+        return;
+    }
+    if (pc.n_comp <= pc.K) {
+        for (uint j = tid; j < pc.K; j += 256u)
+            DST.v[j] = (j < n_vis && SC.v[j] > 0u) ? j : 0xFFFFFFFFu;
+        return;
+    }
+
+    if (tid == 0u) { thresh = 0u; rankLeft = pc.K; }
+    barrier();
+    uint prefix = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0u;
+        barrier();
+        for (uint c = tid; c < pc.n_comp; c += 256u) {
+            uint s = SC.v[c];
+            if ((s & prefix) == thresh) atomicAdd(hist[(s >> shift) & 255u], 1u);
+        }
+        barrier();
+        if (tid == 0u) {
+            for (int b = 255; b >= 0; --b) {
+                if (rankLeft <= hist[b]) { thresh |= uint(b) << shift; break; }
+                rankLeft -= hist[b];
+            }
+        }
+        prefix |= 255u << shift;
+        barrier();
+    }
+
+    const uint width = (pc.n_comp + 255u) / 256u;
+    const uint first = tid * width, last = min(first + width, pc.n_comp);
+    uint hi = 0u, eq = 0u;
+    for (uint c = first; c < last; c++) {
+        uint s = SC.v[c];
+        hi += uint(s > thresh);
+        eq += uint(s == thresh);
+    }
+    aboveBase[tid] = hi;
+    equalBase[tid] = eq;
+    barrier();
+    if (tid == 0u) {
+        uint a = 0u, e = 0u;
+        for (uint i = 0u; i < 256u; i++) {
+            uint na = aboveBase[i], ne = equalBase[i];
+            aboveBase[i] = a; equalBase[i] = e;
+            a += na; e += ne;
+        }
+    }
+    barrier();
+    uint before = equalBase[tid];
+    uint dst = aboveBase[tid] + min(before, rankLeft);
+    for (uint c = first; c < last; c++) {
+        uint s = SC.v[c];
+        if (s > thresh || (s == thresh && before++ < rankLeft)) {
+            if (dst < pc.K) DST.v[dst++] = (c < n_vis && s > 0u) ? c : 0xFFFFFFFFu;
+        }
+    }
+}
+
+#elif defined(SPARSE_ATTN)
+// Unified CSA2 sparse attention: one workgroup (8 subgroups = 256 threads) per (query t, head h).
+// Attends over [win_buf[w0..w1] | comp_kv[topk_idxs[t, 0..comp_k)]] with attn_sink[h],
+// applies fused inverse RoPE on trailing rope_dim, and writes directly in group-major layout
+// oa_in[g * n * group_in + t * group_in + local_h * head_dim + d] for grouped wo_a!
+layout(push_constant) uniform PC {
+    uint64_t q, win_buf, comp_kv, topk_idxs, sinks, cos_sin, oa_in;
+    uint pos0, n, n_prev, win, n_heads, head_dim, rope_dim, comp_k, o_groups;
+    float scale;
+} pc;
+shared float sh_m[8], sh_l[8];
+shared float sh_o[8 * 512];  // 16 KB (supports head_dim up to 512!)
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    if (t >= pc.n || h >= pc.n_heads) return;
+
+    const uint HD = pc.head_dim;
+    const uint pairs = HD >> 1u;
+    F32 Q = F32(pc.q + uint64_t(t * pc.n_heads + h) * HD * 4u);
+
+    // Each lane owns up to 8 FP16 pairs (16 floats -> covers HD up to 512!).
+    // Compile-time [[unroll]] indices keep qreg/oreg/kreg 100% in GPU registers (ZERO local-memory spills!).
+    vec2 qreg[8], oreg[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint p = i * 32u + lane;
+        qreg[i] = (p < pairs) ? vec2(Q.v[p * 2u], Q.v[p * 2u + 1u]) : vec2(0.0);
+        oreg[i] = vec2(0.0);
+    }
+
+    const uint w1 = pc.n_prev + t;
+    const uint w0 = (w1 + 1u > pc.win) ? (w1 + 1u - pc.win) : 0u;
+    const uint n_win = w1 - w0 + 1u;
+    const uint total_k = n_win + pc.comp_k;
+
+    float m_sg = -1e30;
+    float l_sg = 0.0;
+
+    U32 WB = U32(pc.win_buf);
+    U32 CK = U32(pc.comp_kv);
+    U32 TK = U32(pc.topk_idxs + uint64_t(t) * pc.comp_k * 4u);
+
+    for (uint ki = sg; ki < total_k; ki += 8u) {
+        uint row;
+        bool is_win = (ki < n_win);
+        if (is_win) {
+            row = w0 + ki;
+        } else {
+            uint ci = TK.v[ki - n_win];
+            if (ci == 0xFFFFFFFFu) continue;
+            row = ci;
+        }
+
+        vec2 kreg[8];
+        float dp = 0.0;
+        const uint rbase = row * pairs;
+        if (is_win) {
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                uint p = i * 32u + lane;
+                vec2 kv = (p < pairs) ? unpackHalf2x16(WB.v[rbase + p]) : vec2(0.0);
+                kreg[i] = kv;
+                dp += qreg[i].x * kv.x + qreg[i].y * kv.y;
+            }
+        } else {
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                uint p = i * 32u + lane;
+                vec2 kv = (p < pairs) ? unpackHalf2x16(CK.v[rbase + p]) : vec2(0.0);
+                kreg[i] = kv;
+                dp += qreg[i].x * kv.x + qreg[i].y * kv.y;
+            }
+        }
+        float sc = subgroupAdd(dp) * pc.scale;
+        float m_new = max(m_sg, sc);
+        float alpha = exp(m_sg - m_new);
+        float w = exp(sc - m_new);
+        l_sg = l_sg * alpha + w;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) oreg[i] = oreg[i] * alpha + w * kreg[i];
+        m_sg = m_new;
+    }
+
+    if (lane == 0u) { sh_m[sg] = m_sg; sh_l[sg] = l_sg; }
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint p = i * 32u + lane;
+        if (p < pairs) {
+            sh_o[sg * HD + p * 2u]      = oreg[i].x;
+            sh_o[sg * HD + p * 2u + 1u] = oreg[i].y;
+        }
+    }
+    barrier();
+
+    // Merge across the 8 subgroups, include attn_sink[h], apply inverse RoPE, write directly to group-major oa_in!
+    const float sink = F32(pc.sinks).v[h];
+    float m_all = sink;
+    [[unroll]] for (uint s = 0u; s < 8u; s++) m_all = max(m_all, sh_m[s]);
+    float l_all = exp(sink - m_all);
+    float sw[8];
+    [[unroll]] for (uint s = 0u; s < 8u; s++) {
+        sw[s] = sh_l[s] > 0.0 ? exp(sh_m[s] - m_all) : 0.0;
+        l_all += sh_l[s] * sw[s];
+    }
+    const float inv_l = 1.0 / l_all;
+
+    const uint heads_per_grp = pc.n_heads / pc.o_groups;
+    const uint g = h / heads_per_grp;
+    const uint lh = h % heads_per_grp;
+    const uint group_in = heads_per_grp * HD;
+    const uint out_off = (g * pc.n + t) * group_in + lh * HD;
+    F32 OUT = F32(pc.oa_in);
+    F32 CS = F32(pc.cos_sin);
+    const uint pos = pc.pos0 + t;
+    const uint half_rd = pc.rope_dim >> 1u;
+    const uint nope_pairs = (HD - pc.rope_dim) >> 1u;
+
+    // All 256 threads cooperate to write `pairs` (<= 256) output pairs!
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint p = tid; p < pairs; p += 256u) {
+        float a = 0.0, b = 0.0;
+        [[unroll]] for (uint s = 0u; s < 8u; s++) {
+            a += sh_o[s * HD + p * 2u] * sw[s];
+            b += sh_o[s * HD + p * 2u + 1u] * sw[s];
+        }
+        a *= inv_l;
+        b *= inv_l;
+        if (p >= nope_pairs) {
+            uint rp = p - nope_pairs;
+            float c = CS.v[(pos * half_rd + rp) * 2u];
+            float s = CS.v[(pos * half_rd + rp) * 2u + 1u];
+            float na = a * c + b * s;
+            float nb = -a * s + b * c;
+            a = na;
+            b = nb;
+        }
+        OUT.v[out_off + p * 2u]      = a;
+        OUT.v[out_off + p * 2u + 1u] = b;
+    }
+}
+#endif

@@ -1,0 +1,138 @@
+// DeepSeek-V4.1 MoE routing (sqrt(softplus) + noaux_tc bias) and multi-tier output combine kernels.
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+#if defined(ROUTE)
+// One workgroup per token: computes scores = sqrt(softplus(logits)) (or sigmoid/softmax),
+// picks top_k maximizing scores + bias, normalizes unbiased scores * route_scale -> sel[t, top_k], selw[t, top_k].
+layout(push_constant) uniform PC {
+    uint64_t logits, bias, sel, selw;
+    uint n_experts, top_k, gating_func, norm_prob;
+    float route_scale;
+} pc;
+shared float sh_s[1024], sh_b[1024];
+shared float red_val[8];
+shared uint red_idx[8];
+
+void main() {
+    const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint NE = pc.n_experts;
+    F32 L = F32(pc.logits + uint64_t(t) * NE * 4u);
+    F32 B = F32(pc.bias);
+
+    if (pc.gating_func == 1u) {
+        // Softmax
+        float lmax = -3.402823e38;
+        for (uint e = tid; e < NE; e += 256u) lmax = max(lmax, L.v[e]);
+        lmax = subgroupMax(lmax);
+        if (lane == 0u) red_val[sg] = lmax;
+        barrier();
+        if (sg == 0u) {
+            float m = subgroupMax(lane < 8u ? red_val[lane] : -3.402823e38);
+            if (lane == 0u) red_val[0] = m;
+        }
+        barrier();
+        const float mx = red_val[0];
+        float lsum = 0.0;
+        for (uint e = tid; e < NE; e += 256u) {
+            float v = exp(L.v[e] - mx);
+            sh_s[e] = v;
+            lsum += v;
+        }
+        lsum = subgroupAdd(lsum);
+        if (lane == 0u) red_val[sg] = lsum;
+        barrier();
+        if (sg == 0u) {
+            float s = subgroupAdd(lane < 8u ? red_val[lane] : 0.0);
+            if (lane == 0u) red_val[0] = 1.0 / s;
+        }
+        barrier();
+        const float inv = red_val[0];
+        for (uint e = tid; e < NE; e += 256u) {
+            float sc = sh_s[e] * inv;
+            sh_s[e] = sc;
+            sh_b[e] = sc + B.v[e];
+        }
+    } else if (pc.gating_func == 2u) {
+        for (uint e = tid; e < NE; e += 256u) {
+            float sc = sigmoid(L.v[e]);
+            sh_s[e] = sc;
+            sh_b[e] = sc + B.v[e];
+        }
+    } else {
+        // gating_func == 4: sqrt(softplus(logits))
+        for (uint e = tid; e < NE; e += 256u) {
+            float sc = sqrt(softplus(L.v[e]));
+            sh_s[e] = sc;
+            sh_b[e] = sc + B.v[e];
+        }
+    }
+    barrier();
+
+    U32W SEL = U32W(pc.sel + uint64_t(t) * pc.top_k * 4u);
+    F32 SW = F32(pc.selw + uint64_t(t) * pc.top_k * 4u);
+
+    float picked_w[16];
+    uint picked_id[16];
+    for (uint k = 0u; k < pc.top_k; k++) {
+        float best_v = -3.402823e38;
+        uint best_i = 0xFFFFFFFFu;
+        for (uint e = tid; e < NE; e += 256u) {
+            float v = sh_b[e];
+            if (v > best_v || (v == best_v && e < best_i)) { best_v = v; best_i = e; }
+        }
+        float sg_max = subgroupMax(best_v);
+        uint sg_idx = subgroupMin(best_v == sg_max ? best_i : 0xFFFFFFFFu);
+        if (lane == 0u) { red_val[sg] = sg_max; red_idx[sg] = sg_idx; }
+        barrier();
+        if (tid == 0u) {
+            float bv = -3.402823e38;
+            uint bi = 0xFFFFFFFFu;
+            for (uint s = 0u; s < 8u; s++) {
+                if (red_val[s] > bv || (red_val[s] == bv && red_idx[s] < bi)) {
+                    bv = red_val[s];
+                    bi = red_idx[s];
+                }
+            }
+            picked_id[k] = bi;
+            picked_w[k] = sh_s[bi];
+            sh_b[bi] = -3.402823e38;
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        float wsum = 0.0;
+        for (uint k = 0u; k < pc.top_k; k++) wsum += picked_w[k];
+        float inv = (pc.norm_prob != 0u && pc.top_k > 1u) ? (pc.route_scale / (wsum + 1e-20)) : pc.route_scale;
+        for (uint k = 0u; k < pc.top_k; k++) {
+            SEL.v[k] = picked_id[k];
+            SW.v[k] = picked_w[k] * inv;
+        }
+    }
+}
+
+#elif defined(COMBINE)
+// Accumulates weighted GPU expert outputs (and optional CPU expert output cy) onto sh_y -> out:
+//   out[t, d] = sh_y[t, d] + (cy != 0 ? cy[t, d] : 0) + sum_{k=0..top_k-1, row_id[t,k] >= 0} selw[t,k] * ey[row_id[t,k], d]
+layout(push_constant) uniform PC {
+    uint64_t sh_y, ey, cy, row_ids, selw, out_buf;
+    uint n, dim, top_k;
+} pc;
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n * pc.dim) return;
+    const uint t = idx / pc.dim, d = idx % pc.dim;
+    float acc = F32(pc.sh_y).v[idx];
+    if (pc.cy != 0ul) acc += F32(pc.cy).v[idx];
+    U32 RID = U32(pc.row_ids + uint64_t(t) * pc.top_k * 4u);
+    F32 SW = F32(pc.selw + uint64_t(t) * pc.top_k * 4u);
+    for (uint k = 0u; k < pc.top_k; k++) {
+        uint rid = RID.v[k];
+        if (rid != 0xFFFFFFFFu) acc += SW.v[k] * F32(pc.ey + uint64_t(rid) * pc.dim * 4u).v[d];
+    }
+    F32(pc.out_buf).v[idx] = acc;
+}
+#endif

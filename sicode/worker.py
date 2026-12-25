@@ -13,6 +13,8 @@ from .tools import TOOLS
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME_MODELS = os.path.join(os.path.expanduser("~"), ".sicode", "models")  # where `sicode --download-model` puts it
 MODEL_REPO, MODEL_DIR, MODEL_QUANT = "unsloth/Qwen3.8-Flash-Next-GGUF", "Qwen3.8-Flash-Next-GGUF", "UD-Q4_K_XL"
+DS41_REPO, DS41_DIR, DS41_QUANT = "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "DeepSeek-V4.1-Flash-1214-GGUF", "UD-Q4_K_XL"
+EXTRA_MODEL_DIRS = [d for d in (os.environ.get("SICODE_MODELS_DIR"), r"E:\models" if os.name == "nt" else None) if d]
 
 
 def _first(paths):
@@ -38,7 +40,7 @@ def local_models(also=()):
     with safetensors. The 4-bit Flash-Next, the default, comes first.
     """
     found = {}
-    for base in (os.path.join(REPO, "models"), HOME_MODELS):
+    for base in (os.path.join(REPO, "models"), HOME_MODELS, *EXTRA_MODEL_DIRS):
         if not os.path.isdir(base):
             continue
         for name in sorted(os.listdir(base)):
@@ -88,6 +90,39 @@ def download_model(dst=None):
     print(f"{MODEL_REPO} {MODEL_QUANT} -> {dst}")
     snapshot_download(repo_id=MODEL_REPO, local_dir=dst, allow_patterns=[MODEL_QUANT + "/*", "mtp-*.gguf"], max_workers=8)
     return os.path.join(dst, MODEL_QUANT)
+
+
+def download_deepseek(dst=None, quant=DS41_QUANT):
+    """Downloads DeepSeek-V4.1-Flash-1214 UD-Q4_K_XL (506.9 GB, 9 GGUF shards) from Hugging Face.
+
+    Defaults to E:\\models\\DeepSeek-V4.1-Flash-1214-GGUF on Windows when E:\\ exists (otherwise
+    ~/.sicode/models/DeepSeek-V4.1-Flash-1214-GGUF). Re-running resumes cleanly.
+    """
+    import shutil
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError:
+        import sys
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-U", "huggingface_hub"])
+        from huggingface_hub import snapshot_download
+    if not dst:
+        base = r"E:\models" if (os.name == "nt" and os.path.exists("E:\\")) else HOME_MODELS
+        dst = os.path.join(base, DS41_DIR)
+    os.makedirs(dst, exist_ok=True)
+    free_gb = shutil.disk_usage(dst).free / (1024 ** 3)
+    if free_gb < 520:
+        print(f"Warning: {dst} has {free_gb:.1f} GB free; {quant} requires ~507 GB (plus ~10 GB headroom).")
+    # Keep hub/Xet caches on the destination drive without overriding HF_HOME (so ~/.cache/huggingface/token
+    # stays active). Shard 8 (209 GB Engram table) exceeds HF's 50 GB plain-HTTP limit and requires hf_xet;
+    # max_workers=1 downloads one shard at a time cleanly without 8-way Xet contention.
+    cache_dir = os.path.join(os.path.dirname(dst), ".hf_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    os.environ.pop("HF_HUB_DISABLE_XET", None)
+    os.environ.setdefault("HF_XET_CACHE", os.path.join(cache_dir, "xet"))
+    os.environ.setdefault("HF_XET_NUM_CONCURRENT_RANGE_GETS", "16")
+    print(f"{DS41_REPO} {quant} -> {dst} ({free_gb:.1f} GB free)")
+    snapshot_download(repo_id=DS41_REPO, local_dir=dst, cache_dir=cache_dir, allow_patterns=[quant + "/*"], max_workers=1)
+    return os.path.join(dst, quant)
 
 # The system block the model's chat template (tokenizer.chat_template in the GGUF) renders for tool use.
 EFFORT = {
@@ -154,6 +189,32 @@ QWEN4_TOOLS = ("# Tools\n\nYou may call one or more functions to assist with the
                "\n{{parameter-value}}\n</parameter>\n</function>\n</tool_call>")
 QWEN4_EFFORT = {"xhigh": "xhigh", "medium": "high", "low": "low"}
 
+DS41_TOOLS = (
+    "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing "
+    "a \"<｜DSML｜ calls>\" block like the following:\n\n"
+    "<｜DSML｜ calls>\n"
+    "<｜DSML｜ invoke name=\"$TOOL_NAME\">\n"
+    "<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n"
+    "...\n"
+    "</｜DSML｜ invoke>\n"
+    "</｜DSML｜ calls>\n\n"
+    "String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, "
+    "arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
+    "### Available Tool Schemas\n\n{lines}\n\n"
+    "You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls."
+)
+
+
+def ds41_request(effort, prompt, instructions=""):
+    """First-turn request fields for DeepSeek-V4.1-Flash (native DSML tool calling)."""
+    system = prompt
+    if instructions:
+        system += "\n\n# Project instructions\n\nThe repository's own notes for assistants:\n\n" + instructions
+    schemas = [json.dumps({"name": t["name"], "description": t["description"], "parameters": t["input_schema"]})
+               for t in TOOLS]
+    return {"system": system, "tools": DS41_TOOLS.format(lines="\n".join(schemas)),
+            "effort": QWEN4_EFFORT.get(effort, "high")}
+
 
 def tool_lines():
     return [json.dumps({"type": "function", "function": {"name": t["name"], "description": t["description"],
@@ -182,6 +243,8 @@ def system_prompt(effort, prompt, instructions=""):
 
 CALL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*(?:</tool_call>|$)", re.S)
 PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
+DSML_CALL_RE = re.compile(r"<｜DSML｜\s*invoke\s+name=\"([^\"]+)\">(.*?)</｜DSML｜\s*invoke>", re.S)
+DSML_PARAM_RE = re.compile(r"<｜DSML｜\s*parameter\s+name=\"([^\"]+)\"\s+string=\"(true|false)\">(.*?)</｜DSML｜\s*parameter>", re.S)
 SCHEMAS = {t["name"]: t["input_schema"]["properties"] for t in TOOLS}
 
 
@@ -203,15 +266,33 @@ def parse_reply(text):
                     pass
             args[key] = value
         calls.append((name, args))
-    answer = rest.split("<tool_call>")[0].strip()
+    if not calls and "<｜DSML｜" in rest:
+        for name, body in DSML_CALL_RE.findall(rest):
+            name = name.strip()
+            args = {}
+            for key, is_str, value in DSML_PARAM_RE.findall(body):
+                key = key.strip()
+                if is_str == "false":
+                    try:
+                        value = json.loads(value)
+                    except ValueError:
+                        pass
+                elif SCHEMAS.get(name, {}).get(key, {}).get("type") == "integer":
+                    try:
+                        value = int(value.strip())
+                    except ValueError:
+                        pass
+                args[key] = value
+            calls.append((name, args))
+    answer = rest.split("<tool_call>")[0].split("<｜DSML｜")[0].strip()
     return think.strip(), answer, calls
 
 
 class Engine:
     """qwen.exe --pipe: one JSON request per line in, JSON lines out. The engine holds the conversation."""
 
-    def __init__(self, exe=DEFAULT_EXE, model=DEFAULT_MODEL, backend="vulkan", extra=(), vram_cap_gb=0, on_progress=None):
-        """vram_cap_gb: the most VRAM that may be in use on the card, counting other programs (0: no cap)."""
+    def __init__(self, exe=DEFAULT_EXE, model=DEFAULT_MODEL, backend="vulkan", extra=(), vram_cap_gb=0, ram_cap_gb=0, on_progress=None):
+        """vram_cap_gb / ram_cap_gb: most VRAM / physical RAM in use counting other programs (RAM defaults to & caps at 90%)."""
         if not os.path.exists(exe):
             raise RuntimeError(f"{exe} not found: build the engine (setup.bat) or set SICODE_ENGINE")
         if not os.path.exists(model):
@@ -231,6 +312,18 @@ class Engine:
             others = (now[0] >> 20) if now else 0
             self.vram_limit_mb = max(0, int(vram_cap_gb * 1024) - others)
             env["QW_VRAM_LIMIT_MB"] = str(self.vram_limit_mb)
+        self.ram_cap_mb = None
+        ram_now = sysinfo.ram()
+        if ram_now and ram_now[1] > 0:
+            max_90_mb = (ram_now[1] * 9 // 10) >> 20
+            if ram_cap_gb and ram_cap_gb > 0:
+                self.ram_cap_mb = min(int(ram_cap_gb * 1024), max_90_mb)
+            else:
+                self.ram_cap_mb = max_90_mb
+            env["QW_RAM_CAP_MB"] = str(self.ram_cap_mb)
+        elif ram_cap_gb and ram_cap_gb > 0:
+            self.ram_cap_mb = int(ram_cap_gb * 1024)
+            env["QW_RAM_CAP_MB"] = str(self.ram_cap_mb)
         self.proc = subprocess.Popen([os.path.abspath(exe), "--pipe", "--model", os.path.abspath(model), "--backend", backend, *extra],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
                                      creationflags=flags, env=env)
@@ -240,6 +333,7 @@ class Engine:
                 ("ready in", 0.98, "finalizing"),
                 ("touched", 0.90, "warming expert weights in RAM"),
                 ("preloaded", 0.70, "preloading hot experts"),
+                ("[ds41 3-tier]", 0.75, "initializing 3-tier VRAM+RAM+SSD cache"),
                 ("expert cache", 0.50, "allocating expert cache"),
                 ("VRAM:", 0.45, "sizing VRAM"),
                 ("dense weights", 0.35, "uploading dense weights"),
@@ -363,8 +457,13 @@ def run_task(engine, workspace, task, on_event=lambda kind, data: None, effort="
     if fresh:
         engine.reset()
     stats = {"steps": 0, "gen_tokens": 0, "prefill_tokens": 0, "ctx_used": 0, "gen_s": 0.0}
-    qwen4 = getattr(engine, "chat_format", "") == "qwen4"
-    if qwen4:
+    chat_fmt = getattr(engine, "chat_format", "")
+    qwen4 = chat_fmt == "qwen4"
+    ds41 = chat_fmt == "deepseek41"
+    if ds41:
+        first = ds41_request(effort, prompt, instructions)
+        system, extra = first.pop("system"), first
+    elif qwen4:
         first = qwen4_request(effort, prompt, instructions)
         system, extra = first.pop("system"), first
     else:
@@ -396,10 +495,10 @@ def run_task(engine, workspace, task, on_event=lambda kind, data: None, effort="
         for name, args in calls:
             on_event("call", (name, args))
             # file contents must not be read as chat-template control tokens
-            result = workspace.call(name, args).replace("<|im_", "<| im_")
+            result = workspace.call(name, args).replace("<|im_", "<| im_").replace("<｜", "< ｜")
             on_event("result", result)
             results.append(result)
-        if qwen4:
+        if qwen4 or ds41:
             tool_results = results
         else:
             user = "\n".join(f"<tool_response>\n{r}\n</tool_response>" for r in results)

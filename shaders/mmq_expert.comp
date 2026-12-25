@@ -55,6 +55,12 @@ uint weightWord(uint64_t weights, uint64_t scales, uint row, uint group, uint wo
 #if defined(C_Q8)
     dm = vec2(F32(scales).v[block], 0.0);
     return w.v[block * 8u + word];
+#elif defined(C_MXFP4)
+    uint b = block * 17u;
+    uint e = (w.v[b >> 2u] >> ((b & 3u) * 8u)) & 0xFFu;
+    dm = vec2(e8m0_to_f32_half(e), 0.0);
+    uint q = load_u32_unaligned(w, b + 1u + (word & 3u) * 4u);
+    return mxfp4x4_i8(q, (word >> 2u) * 4u);
 #elif defined(C_Q6K)
     uint halfBlock = group % 2u, j = k % 8u, h = j / 4u, quarter = j % 4u;
     uint base = (block / 8u) * 53u, si = 2u * j + halfBlock;
@@ -181,8 +187,13 @@ void main() {
     // Each pass lays out 32 token columns across all 64 output features in tail.
     [[unroll]] for (uint j = 0; j < 2u; ++j) {
         if (tb + j * 16u < e.count) {
-            for (int i = 0; i < out1[j].length(); ++i)
+            for (int i = 0; i < out1[j].length(); ++i) {
+#ifdef SWIGLU_CLAMP
+                out1[j][i] = silu(min(out1[j][i], float(SWIGLU_CLAMP))) * clamp(out2[j][i], -float(SWIGLU_CLAMP), float(SWIGLU_CLAMP));
+#else
                 out1[j][i] = silu(out1[j][i]) * out2[j][i];
+#endif
+            }
             coopMatStore(out1[j], tail, (sg % 2u) * 16u * 64u + rb, 64u, COL);
         }
         barrier();
@@ -208,8 +219,13 @@ void main() {
         if (t >= e.count)
             continue;
 #ifdef SWIGLU
-        for (int i = 0; i < out1[j].length(); ++i)
+        for (int i = 0; i < out1[j].length(); ++i) {
+#ifdef SWIGLU_CLAMP
+            out1[j][i] = silu(min(out1[j][i], float(SWIGLU_CLAMP))) * clamp(out2[j][i], -float(SWIGLU_CLAMP), float(SWIGLU_CLAMP));
+#else
             out1[j][i] = silu(out1[j][i]) * out2[j][i];
+#endif
+        }
 #endif
         uint dst = (e.start + t) * pc.rows + row0 + rb;
         if (t + 16u <= e.count) {

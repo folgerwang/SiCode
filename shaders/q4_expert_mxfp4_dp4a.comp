@@ -1,0 +1,134 @@
+// Fast DP4A MXFP4 routed-expert decode kernel (1 subgroup = 32 lanes per row, 8 rows per workgroup).
+// Each lane loads ONE full 17-byte MXFP4 block (32 weights) in 5 aligned uint32 words, decodes via
+// branchless register ALU (0xC8643210u), and computes 8x dotPacked4x8EXT against Q8_1-quantized X.
+#version 460
+#include "common.glsl"
+#include "q4_codec.glsl"
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 256) in;
+#ifdef DECODE_ROWS
+#define NT DECODE_ROWS
+#else
+#define NT 8
+#endif
+
+struct Entry { uint64_t base; uint start, count; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Table { Entry e[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t table, toks, xq, xs, y;
+    uint woff1, woff2, rows, cols, y_stride, x_mode;
+} pc;
+
+int dp32(uvec4 wa, uvec4 wb, uvec4 xa, uvec4 xb) {
+    int s = dotPacked4x8EXT(int(wa.x), int(xa.x));
+    s += dotPacked4x8EXT(int(wa.y), int(xa.y));
+    s += dotPacked4x8EXT(int(wa.z), int(xa.z));
+    s += dotPacked4x8EXT(int(wa.w), int(xa.w));
+    s += dotPacked4x8EXT(int(wb.x), int(xb.x));
+    s += dotPacked4x8EXT(int(wb.y), int(xb.y));
+    s += dotPacked4x8EXT(int(wb.z), int(xb.z));
+    s += dotPacked4x8EXT(int(wb.w), int(xb.w));
+    return s;
+}
+
+void decode_mxfp4_block_i8(U32 W, uint byteOff, out float d, out uvec4 wa, out uvec4 wb) {
+    const uint wi = byteOff >> 2u;
+    const uint bo = byteOff & 3u;
+    const uint w0 = W.v[wi], w1 = W.v[wi + 1u], w2 = W.v[wi + 2u], w3 = W.v[wi + 3u], w4 = W.v[wi + 4u];
+    uint e, u0, u1, u2, u3;
+    if (bo == 0u) {
+        e = w0 & 0xFFu;
+        u0 = (w0 >> 8u)  | (w1 << 24u);
+        u1 = (w1 >> 8u)  | (w2 << 24u);
+        u2 = (w2 >> 8u)  | (w3 << 24u);
+        u3 = (w3 >> 8u)  | (w4 << 24u);
+    } else if (bo == 1u) {
+        e = (w0 >> 8u) & 0xFFu;
+        u0 = (w0 >> 16u) | (w1 << 16u);
+        u1 = (w1 >> 16u) | (w2 << 16u);
+        u2 = (w2 >> 16u) | (w3 << 16u);
+        u3 = (w3 >> 16u) | (w4 << 16u);
+    } else if (bo == 2u) {
+        e = (w0 >> 16u) & 0xFFu;
+        u0 = (w0 >> 24u) | (w1 << 8u);
+        u1 = (w1 >> 24u) | (w2 << 8u);
+        u2 = (w2 >> 24u) | (w3 << 8u);
+        u3 = (w3 >> 24u) | (w4 << 8u);
+    } else {
+        e = w0 >> 24u;
+        u0 = w1;
+        u1 = w2;
+        u2 = w3;
+        u3 = w4;
+    }
+    d = e8m0_to_f32_half(e);
+    wa = uvec4(mxfp4x4_i8(u0, 0u), mxfp4x4_i8(u1, 0u), mxfp4x4_i8(u2, 0u), mxfp4x4_i8(u3, 0u));
+    wb = uvec4(mxfp4x4_i8(u0, 4u), mxfp4x4_i8(u1, 4u), mxfp4x4_i8(u2, 4u), mxfp4x4_i8(u3, 4u));
+}
+
+void main() {
+    const uint team = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint row = gl_WorkGroupID.x * 8u + team;
+    if (row >= pc.rows) return;
+    const uint nblk = pc.cols >> 5u;
+
+    const Entry en = Table(pc.table).e[gl_WorkGroupID.y];
+#ifdef DECODE_ROWS
+    const uint nt = DECODE_ROWS;
+#else
+    const uint nt = en.count;
+#endif
+    uint xrow[NT];
+    [[unroll]] for (uint t = 0; t < NT; t++)
+        xrow[t] = t < nt ? (pc.x_mode == 0u ? U32(pc.toks).v[en.start + t] : en.start + t) : 0u;
+
+    U32 W1 = U32(en.base + pc.woff1);
+#ifdef SWIGLU
+    U32 W2 = U32(en.base + pc.woff2);
+#endif
+    const uint row_byte0 = row * nblk * 17u;
+
+    float acc1[NT], acc2[NT];
+    [[unroll]] for (uint t = 0; t < NT; t++) { acc1[t] = 0.0; acc2[t] = 0.0; }
+
+    for (uint b = lane; b < nblk; b += 32u) {
+        const uint boff = row_byte0 + b * 17u;
+        float d1;
+        uvec4 w1a, w1b;
+        decode_mxfp4_block_i8(W1, boff, d1, w1a, w1b);
+#ifdef SWIGLU
+        float d2;
+        uvec4 w2a, w2b;
+        decode_mxfp4_block_i8(W2, boff, d2, w2a, w2b);
+#endif
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            if (t >= nt) break;
+            const uint xr = xrow[t];
+            U4 X = U4(pc.xq + uint64_t(xr) * pc.cols);
+            const uvec4 xa = X.v[b * 2u], xb = X.v[b * 2u + 1u];
+            const float xsc = F32(pc.xs).v[xr * nblk + b];
+            acc1[t] = fma(float(dp32(w1a, w1b, xa, xb)), d1 * xsc, acc1[t]);
+#ifdef SWIGLU
+            acc2[t] = fma(float(dp32(w2a, w2b, xa, xb)), d2 * xsc, acc2[t]);
+#endif
+        }
+    }
+
+    [[unroll]] for (uint t = 0; t < NT; t++) {
+        if (t >= nt) break;
+        float r = subgroupAdd(acc1[t]);
+#ifdef SWIGLU
+#ifdef SWIGLU_CLAMP
+        float r2 = clamp(subgroupAdd(acc2[t]), -float(SWIGLU_CLAMP), float(SWIGLU_CLAMP));
+        r = silu(min(r, float(SWIGLU_CLAMP))) * r2;
+#else
+        r = silu(r) * subgroupAdd(acc2[t]);
+#endif
+#endif
+        if (lane == 0u) {
+            F32(pc.y + uint64_t(en.start + t) * pc.y_stride * 4u).v[row] = r;
+        }
+    }
+}

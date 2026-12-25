@@ -147,7 +147,12 @@ void main() {
         if (t >= nt) break;
         float r = subgroupAdd(acc1[t]);
 #ifdef SWIGLU
+#ifdef SWIGLU_CLAMP
+        float r2 = clamp(subgroupAdd(acc2[t]), -float(SWIGLU_CLAMP), float(SWIGLU_CLAMP));
+        r = silu(min(r, float(SWIGLU_CLAMP))) * r2;
+#else
         r = silu(r) * subgroupAdd(acc2[t]);
+#endif
 #endif
         if (lane == 0u) {
 #ifdef EXPERT

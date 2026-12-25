@@ -50,6 +50,7 @@ HELP = f"""{BOLD}Requests{OFF}
   /compact         replace the local conversation by its summary, to free context
   /context         models, context use, tokens spent, memory, mode
   /status          RAM, VRAM and the VRAM cache rate
+  /ram [GB]        the most RAM that may be in use on this computer (0: auto 90% cap, max 90%)
   /vram [GB]       the most VRAM that may be in use on the card (0: no cap)
   /dir [path]      show or switch the working folder (starts new conversations)
   /diff            git diff of the workspace
@@ -116,6 +117,28 @@ def ask_for_key():
     except OSError as e:
         print(f"{DIM}  not saved ({e}); it is used for this run only{OFF}")
     return True
+
+
+def max_ram_cap_gb():
+    """90% of the system's maximum usable physical RAM, in GiB (0.0 if unknown)."""
+    r = sysinfo.ram()
+    if not r or r[1] <= 0:
+        return 0.0
+    return round((r[1] * 0.90) / 1073741824.0, 1)
+
+
+def ram_cap(a):
+    """The RAM cap in GB (clamped to <= 90% of max usable physical RAM; 0 = auto 90% cap)."""
+    raw = getattr(a, "ram_cap", None)
+    if raw is not None:
+        val = max(0.0, float(raw))
+    else:
+        try:
+            val = max(0.0, float(load_config().get("ram_cap_gb") or 0))
+        except (TypeError, ValueError):
+            val = 0.0
+    lim = max_ram_cap_gb()
+    return min(val, lim) if (val > 0 and lim > 0) else val
 
 
 def vram_cap(a):
@@ -435,8 +458,11 @@ class App:
         ram, vram = sysinfo.ram(), sysinfo.vram()
         if ram:
             mine = sysinfo.process_ram(self.engine.proc.pid) if self.engine else None
+            rcap = ram_cap(self.a)
+            rmax = max_ram_cap_gb()
+            cap_txt = f"; cap {rcap:g} GB" if rcap else (f"; auto cap {rmax:g} GB (90% max)" if rmax else "; auto 90% cap")
             out.append(f"  RAM             {gb(ram[0])} of {gb(ram[1])} GB in use"
-                       + (f" (the local model holds {gb(mine)} GB)" if mine else ""))
+                       + (f" (the local model holds {gb(mine)} GB)" if mine else "") + cap_txt)
         cap = vram_cap(self.a)
         if vram:
             out.append(f"  VRAM            {gb(vram[0])} of {gb(vram[1])} GB in use, all programs"
@@ -462,7 +488,8 @@ class App:
         if self.engine is None:
             print(f"{DIM}loading Qwen3.8-Flash-Next ...{OFF}", flush=True)
             t0 = time.time()
-            self.engine = Engine(self.a.exe, self.a.worker_model, self.a.backend, vram_cap_gb=vram_cap(self.a))
+            self.engine = Engine(self.a.exe, self.a.worker_model, self.a.backend,
+                                 vram_cap_gb=vram_cap(self.a), ram_cap_gb=ram_cap(self.a))
             print(f"{DIM}local model ready in {time.time() - t0:.0f} s (context {self.engine.ctx:,} tokens){OFF}")
         return self.engine
 
@@ -874,6 +901,29 @@ class App:
                   f"  workspace       {self.ws.root}")
         elif name == "/status":
             print("\n".join(self.status_lines()))
+        elif name == "/ram":
+            rmax = max_ram_cap_gb()
+            if arg:
+                try:
+                    gb = max(0.0, float(arg))
+                except ValueError:
+                    print(f"{RED}give the RAM cap in GB, or 0 for auto 90% cap{OFF}")
+                    return True
+                if gb > 0 and rmax > 0 and gb > rmax:
+                    gb = rmax
+                    print(f"{DIM}[clamped to 90% of maximum usable RAM: {rmax:g} GB]{OFF}")
+                changed = gb != ram_cap(self.a)
+                self.a.ram_cap = gb
+                try:
+                    save_config(ram_cap_gb=gb)
+                except OSError:
+                    pass
+                if changed and self.engine:
+                    self.unload_engine()
+                    print(f"{DIM}[the local model reloads with the next request]{OFF}")
+            cap = ram_cap(self.a)
+            eff = f"{cap:g} GB" if cap else (f"auto {rmax:g} GB (90% of usable RAM)" if rmax else "auto 90% of usable RAM")
+            print(f"{DIM}RAM cap: {eff}, counting other programs{OFF}")
         elif name == "/vram":
             if arg:
                 try:
@@ -1143,6 +1193,9 @@ def main():
     ap.add_argument("--vram-cap", type=float, default=None, metavar="GB",
                     help="the most VRAM that may be in use on the card, counting other programs (default: the saved "
                          "setting, else no cap); the local model sizes its expert cache to stay under it")
+    ap.add_argument("--ram-cap", type=float, default=None, metavar="GB",
+                    help="the most physical RAM that may be in use on the computer, counting other programs "
+                         "(default: auto 90%% of maximum usable RAM; capped at 90%%)")
     ap.add_argument("--backend", default="vulkan", choices=["vulkan", "cuda", "cpu"], help="where the local model runs")
     ap.add_argument("-p", "--prompt", help="run one request and exit; may start with [l] local, [c] cloud or [m] mix")
     ap.add_argument("--planner", default="auto", choices=["auto", *planners.PLANNERS],
@@ -1156,6 +1209,10 @@ def main():
     ap.add_argument("--no-browser", action="store_true", help="with --web: print the address, do not open it")
     ap.add_argument("--download-model", action="store_true",
                     help="download the local model (about 115 GB) to ~/.sicode/models and exit")
+    ap.add_argument("--download-deepseek", action="store_true",
+                    help="download DeepSeek-V4.1-Flash UD-Q4_K_XL (507 GB) to E:\\models (or --download-dir) and exit")
+    ap.add_argument("--download-dir", default=None, metavar="PATH",
+                    help="target folder for --download-model / --download-deepseek")
     ap.add_argument("--update", action="store_true",
                     help="check GitHub for a newer SiCode release and install it")
     ap.add_argument("--version", action="version", version="sicode " + __version__)
@@ -1177,7 +1234,11 @@ def main():
         return
     if a.download_model:
         from .worker import download_model
-        print("downloaded to " + download_model())
+        print("downloaded to " + download_model(a.download_dir))
+        return
+    if a.download_deepseek:
+        from .worker import download_deepseek
+        print("downloaded to " + download_deepseek(a.download_dir))
         return
     if a.yes:
         a.mode = "auto"

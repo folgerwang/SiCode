@@ -47,6 +47,8 @@ struct Job {
     int n = 1;
     const float* xsum = nullptr;  // filled by run_jobs
     const GMat* up = nullptr;     // same shape and codec as m: write silu(X m^T) * (X up^T)
+    float swiglu_limit = 0.0f;    // when > 0 and up != nullptr: clamp gate <= lim, up in [-lim, lim]
+    const float* row_scale = nullptr;  // optional per-token output scale [n] (applied after SwiGLU)
 };
 void run_jobs(ThreadPool& pool, const std::vector<Job>& jobs);
 

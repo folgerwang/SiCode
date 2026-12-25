@@ -33,6 +33,7 @@
 
 uint64_t qw_system_free_vram(const char* device_name);  // vram_query.cpp: over all processes, 0 = unknown
 uint64_t qw_available_ram();                            // vram_query.cpp: physical RAM free or in the file cache, 0 = unknown
+uint64_t qw_total_ram();                                // vram_query.cpp: total usable physical RAM, 0 = unknown
 
 #define CUDA_CHECK(x)                                                                                               \
     do {                                                                                                            \
@@ -2084,9 +2085,16 @@ private:
         for (const CLayer& g : L_) total += g.slot_size * E;
         if (!ev) {
             const uint64_t avail = qw_available_ram();
-            if (avail < 2 * (uint64_t)total + (8ull << 30)) {
-                std::fprintf(stderr, "[cuda] no expert arena: it needs %.0f GB of free RAM beside the model file, %.0f GB are free\n",
-                             total / 1073741824.0, avail / 1073741824.0);
+            const uint64_t total_ram = qw_total_ram();
+            uint64_t min_free = std::max<uint64_t>(8ull << 30, total_ram / 10);
+            if (const char* cap_env = std::getenv("QW_RAM_CAP_MB"); cap_env && cap_env[0]) {
+                const long long mb = std::atoll(cap_env);
+                if (mb > 0 && total_ram > ((uint64_t)mb << 20))
+                    min_free = std::max(min_free, total_ram - ((uint64_t)mb << 20));
+            }
+            if (avail < 2 * (uint64_t)total + min_free) {
+                std::fprintf(stderr, "[cuda] no expert arena: it needs %.0f GB of free RAM beside the model file (keeping %.0f GB free), %.0f GB are free\n",
+                             (2 * (uint64_t)total) / 1073741824.0, min_free / 1073741824.0, avail / 1073741824.0);
                 return;
             }
         }

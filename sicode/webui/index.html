@@ -391,6 +391,8 @@ dialog input[type=text], dialog input[type=password], dialog select { width: 100
   <div class="dim" id="localnote" style="font-size:12.5px;margin-top:6px"></div>
   <label for="vramcap">Most VRAM in use on the card, in GB, counting other programs (0 = no cap)</label><input type="text" id="vramcap" inputmode="decimal" autocomplete="off">
   <div class="dim" id="vramnote" style="font-size:12.5px;margin-top:6px"></div>
+  <label for="ramcap">Most RAM in use on this computer, in GB, counting other programs (0 = auto 90% cap)</label><input type="text" id="ramcap" inputmode="decimal" autocomplete="off">
+  <div class="dim" id="ramnote" style="font-size:12.5px;margin-top:6px"></div>
   <label for="watchdog">Cloud AI monitor for long local jobs, in minutes (0 = off; default 10)</label><input type="text" id="watchdog" inputmode="decimal" autocomplete="off">
   <div class="dim" style="font-size:12.5px;margin-top:6px">When a local job runs longer than this, the selected cloud model checks its progress and decides whether to wait or force-stop it.</div>
   <label for="key">Claude API key (only for the "Claude API key" planner; saved in ~/.sicode/config.json)</label><input type="password" id="key" placeholder="sk-ant-..." autocomplete="off">
@@ -1003,9 +1005,14 @@ const gb = b => (b / 1073741824).toFixed(b < 107374182400 ? 1 : 0);
 let lastSys = null;
 function renderSys(y) {
   lastSys = y;
-  if (y.ram) gauge('g-ram', y.ram[0] / y.ram[1], gb(y.ram[0]) + ' / ' + gb(y.ram[1]) + ' GB',
-    'Physical memory in use on this computer' + (y.engine_ram ? '\nThe local model holds ' + gb(y.engine_ram) + ' GB of it' : ''), y.ram[0] / y.ram[1] > 0.92);
-  else gauge('g-ram', null, 'n/a');
+  if (y.ram) {
+    const rmax = st && st.ram_max_cap ? st.ram_max_cap : (0.9 * y.ram[1] / 1073741824);
+    const rcap = (st && st.ram_cap) ? st.ram_cap : rmax;
+    gauge('g-ram', y.ram[0] / y.ram[1], gb(y.ram[0]) + ' / ' + gb(y.ram[1]) + ' GB',
+      'Physical memory in use on this computer'
+      + (y.engine_ram ? '\nThe local model holds ' + gb(y.engine_ram) + ' GB of it' : '')
+      + '\nRAM cap: ' + rcap.toFixed(1) + ' GB (max 90% of usable RAM)', y.ram[0] / y.ram[1] > 0.90);
+  } else gauge('g-ram', null, 'n/a');
   if (y.vram) gauge('g-vram', y.vram[0] / y.vram[1], gb(y.vram[0]) + ' / ' + gb(y.vram[1]) + ' GB', '', y.vram[0] / y.vram[1] > 0.95);
   else gauge('g-vram', null, 'n/a', 'No NVIDIA GPU was found');
   const c = y.cache;
@@ -1182,7 +1189,7 @@ function addMediaFiles(files) {
 }
 async function send() {
   const box = $('text'), text = box.value.trim();
-  if (isBusy(cur)) { api('/api/stop', {task: cur}); return; }
+  if (isBusy(cur)) return;
   if ((!text && !pendingMedia.length) || !cur) return;
   const ratio = parseInt($('cloudmix').value, 10) || 0;
   route = ratio <= 0 ? 'local' : ratio >= 100 ? 'cloud' : 'hybrid';
@@ -1227,7 +1234,7 @@ function connect() {
 
 // --- wiring ---
 $('new').onclick = () => chooseFolder();  // a new task starts with choosing its folder
-$('send').onclick = send;
+$('send').onclick = () => { if (isBusy(cur)) { api('/api/stop', {task: cur}); return; } send(); };
 $('attach').onclick = () => $('mediafile').click();
 $('mediafile').onchange = e => { addMediaFiles(e.target.files); e.target.value = ''; };
 $('box').addEventListener('dragover', e => { e.preventDefault(); });
@@ -1474,13 +1481,19 @@ $('settings').onclick = () => { const ps = $('planner'); ps.textContent = '';
   lm.value = st.local_model; if (lm.value !== st.local_model) { lm.append(new Option(st.local_model, st.local_model)); lm.value = st.local_model; }
   $('localnote').textContent = 'SiCode is built and tested with the 4-bit Qwen3.8-Flash-Next. Other models load the same way but may follow its tool format less reliably. Changing the model reloads it on the next request.';
   $('vramcap').value = st.vram_cap || 0;
+  $('ramcap').value = st.ram_cap || 0;
   $('watchdog').value = st.watchdog_minutes ?? 10;
   $('vramnote').textContent = 'The local model sizes its expert cache to stay under the cap; a lower cap is slower. ' +
     (lastSys && lastSys.vram ? 'The card has ' + gb(lastSys.vram[1]) + ' GB; ' + gb(lastSys.vram[0]) + ' GB are in use now. ' : '') +
     'Changing it reloads the model on the next request.';
+  $('ramnote').textContent = 'Hard-limited to at most 90% of usable physical RAM' +
+    (st.ram_max_cap ? ' (' + st.ram_max_cap.toFixed(1) + ' GB max' +
+      (lastSys && lastSys.ram ? ' of ' + gb(lastSys.ram[1]) + ' GB; ' + gb(lastSys.ram[0]) + ' GB are in use now' : '') + '). ' : '. ') +
+    'Changing it reloads the model on the next request.';
   $('key').value = ''; $('key').placeholder = st.key ? 'a key is set; type to replace it' : 'sk-ant-...'; $('setdlg').showModal(); checkUpdateUI(); };
 $('saveset').onclick = async () => { if ($('key').value.trim()) await api('/api/key', {key: $('key').value.trim()}); if ($('localmodel').value !== st.local_model) { const r = await api('/api/localmodel', {path: $('localmodel').value}); if (r.error) { alert(r.error); return; } }
   const cap = parseFloat($('vramcap').value); if (!isNaN(cap) && cap !== (st.vram_cap || 0)) await api('/api/vramcap', {gb: cap});
+  const rcap = parseFloat($('ramcap').value); if (!isNaN(rcap) && rcap !== (st.ram_cap || 0)) await api('/api/ramcap', {gb: rcap});
   const wd = parseFloat($('watchdog').value); if (!isNaN(wd) && wd !== (st.watchdog_minutes ?? 10)) await api('/api/watchdog', {minutes: wd});
   const enabled = {}, quota = {};
   for (const cb of document.querySelectorAll('#providerlist input[data-pid]')) enabled[cb.dataset.pid] = cb.checked;

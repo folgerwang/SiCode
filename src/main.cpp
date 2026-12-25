@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "backend.h"
+#include "ds41.h"
 #include "gguf.h"
 #include "json.h"
 #include "model.h"
@@ -68,6 +69,10 @@ struct Options {
     int threads = 0;
     size_t expert_cache_mb = 0;  // 0 = auto
     bool expert_cache_set = false;
+    size_t ram_cache_mb = 0;     // Tier-2 RAM expert cache (DeepSeek-V4.1, 0 = auto)
+    bool ram_cache_set = false;
+    size_t engram_cache_mb = 0;  // Engram hot-row RAM cache (DeepSeek-V4.1, 0 = auto)
+    bool force_file_io = false;  // force file-backed expert/engram reads even on mmapped shards
     float temperature = 1.0f, top_p = 0.95f;
     int top_k = 20;
     uint64_t seed = 0;
@@ -110,6 +115,8 @@ void usage() {
         "  --temp T --top-k K --top-p P --seed S --greedy\n"
         "  --threads N          CPU threads (default: all)\n"
         "  --expert-cache MB    GPU expert cache size (vulkan, default: auto)\n"
+        "  --ram-cache MB       Tier-2 RAM expert cache size (deepseek41, default: auto)\n"
+        "  --engram-cache MB    Engram hot-row RAM cache size (deepseek41, default: 512)\n"
         "  --draft N            tokens drafted per pass by the MTP draft head (GGUF model on vulkan, default 3,\n"
         "                       0 = off); uses the embedded head or an mtp-*.gguf above the model directory\n"
         "  --mtp FILE           use this draft head GGUF instead\n"
@@ -264,6 +271,9 @@ int main(int argc, char** argv) {
         else if (a == "--greedy") o.greedy = true;
         else if (a == "--threads") o.threads = std::stoi(next());
         else if (a == "--expert-cache") { o.expert_cache_mb = std::stoull(next()); o.expert_cache_set = true; }
+        else if (a == "--ram-cache") { o.ram_cache_mb = std::stoull(next()); o.ram_cache_set = true; }
+        else if (a == "--engram-cache") o.engram_cache_mb = std::stoull(next());
+        else if (a == "--force-file-io") o.force_file_io = true;
         else if (a == "--draft") o.draft = std::stoi(next());
         else if (a == "--mtp") o.mtp_path = next();
         else if (a == "--no-pin") o.no_pin = true;
@@ -281,12 +291,21 @@ int main(int argc, char** argv) {
     }
 
     try {
-        // A GGUF (file or directory of shards) selects the qwen4exp path; otherwise FP8 safetensors.
+        // A GGUF (file or directory of shards) selects qwen4exp or deepseek41; otherwise FP8 safetensors.
         std::unique_ptr<Gguf> gguf;
-        if (Gguf::is_gguf_path(o.model_dir)) gguf = std::make_unique<Gguf>(o.model_dir);
+        std::string gguf_arch;
+        if (Gguf::is_gguf_path(o.model_dir)) {
+            gguf_arch = Gguf::peek_architecture(o.model_dir);
+            // DeepSeek-V4.1 UD-Q4_K_XL is 507 GB across 9 shards: keep shards > 16 GB file-backed
+            // (non-mmapped) so Shards 2-8 stream via parallel NVMe handles without 507 GB working-set bloat.
+            const size_t mmap_limit = (gguf_arch == "deepseek41") ? (16ULL << 30) : 0;
+            gguf = std::make_unique<Gguf>(o.model_dir, mmap_limit);
+            if (gguf_arch.empty()) gguf_arch = gguf->kv_str("general.architecture");
+        }
+        const bool is_ds41 = (gguf_arch == "deepseek41");
         const std::string state_dir = gguf ? gguf->dir() : o.model_dir;
-        // The Qwen3.8 chat template renders earlier assistant turns with their reasoning (preserve_thinking).
-        if (gguf) o.keep_think = true;
+        // Qwen3.8 preserves reasoning across turns by default; DeepSeek-V4.1 drops prior thinking by default.
+        if (gguf && !is_ds41) o.keep_think = true;
         if (o.drop_think) o.keep_think = false;
         Tokenizer tok;
         if (gguf)
@@ -317,9 +336,34 @@ int main(int argc, char** argv) {
         std::unique_ptr<Gguf> mtp;
         Q4Config qcfg;
         Q4Weights qw;
+        Ds41Config dcfg;
+        Ds41Weights dw;
         struct { int vocab = 0, n_layers = 0; size_t n_tensors = 0; std::vector<int> eos_ids; } cfg;
         std::unique_ptr<Backend> be;
-        if (gguf) {
+        if (gguf && is_ds41) {
+            gguf->check_complete();
+            dcfg = Ds41Config::load(*gguf);
+            dw.load(*gguf, dcfg);
+            cfg = {dcfg.vocab, dcfg.n_layers, gguf->count(), dcfg.eos_ids};
+            const int ctx = o.max_ctx ? o.max_ctx : 65536;
+            Ds41Options dop;
+            dop.ram_cache_mb = o.ram_cache_mb;
+            dop.ram_cache_set = o.ram_cache_set;
+            dop.engram_cache_mb = o.engram_cache_mb;
+            dop.force_file_io = o.force_file_io;
+            dop.vk.expert_cache_mb = o.expert_cache_mb;
+            dop.vk.expert_cache_set = o.expert_cache_set;
+            dop.vk.stats_path = o.no_stats ? "" : state_dir + "/expert_usage.bin";
+            dop.vk.pin_experts = !o.no_pin;
+            dop.vk.hybrid = o.hybrid;
+            dop.vk.threads = o.threads;
+            if (o.backend == "cpu") be = make_ds41_cpu_backend(dcfg, dw, ctx, o.threads, dop);
+#ifdef QW_VULKAN
+            else if (o.backend == "vulkan" || o.backend == "vk")
+                be = make_ds41_vulkan_backend(dcfg, dw, ctx, dop);
+#endif
+            else throw std::runtime_error("unknown/unavailable backend for deepseek41: " + o.backend);
+        } else if (gguf) {
             gguf->check_complete();
             qcfg = Q4Config::load(*gguf);
             qw.load(*gguf, qcfg);
@@ -441,44 +485,79 @@ int main(int argc, char** argv) {
         }
 
         Sampler sampler(o);
-        const int im_end = tok.token_id("<|im_end|>");
+        const bool fmt_ds41 = is_ds41;
+        const int im_end = fmt_ds41 ? tok.token_id("<｜end▁of▁sentence｜>") : tok.token_id("<|im_end|>");
         // Qwen4 chat template: "<think>" without a newline opens the reply, "<think></think>" when thinking is off,
         // and the system turn starts with "Reasoning effort is set to ...".
         bool fmt_q4 = false;
-        if (gguf)
+        if (gguf && !fmt_ds41)
             if (const GValue* t = gguf->find_kv("tokenizer.chat_template"); t && t->kind == GValue::Str)
                 fmt_q4 = t->str.find("'Reasoning effort is set to ' + effort") != std::string::npos;
-        if (fmt_q4) std::fprintf(stderr, "[chat format: Qwen4]\n");
+        if (fmt_ds41) std::fprintf(stderr, "[chat format: DeepSeek-V4.1]\n");
+        else if (fmt_q4) std::fprintf(stderr, "[chat format: Qwen4]\n");
         std::vector<std::string> tool_results;  // pipe mode: tool turns to send before the next reply
         auto is_eos = [&](int id) { return std::find(cfg.eos_ids.begin(), cfg.eos_ids.end(), id) != cfg.eos_ids.end(); };
+        auto ds41_effort_budget = [&](const std::string& e) -> std::string {
+            if (e == "low" || e == "minimal") return "50";
+            if (e == "max") return "100";
+            return "75";
+        };
 
         // One chat turn. The history is kept in the form the official chat template renders it: earlier
         // assistant turns appear without their <think> block. The recurrent state is snapshotted right after
-        // "<|im_start|>assistant\n"; once the reply is done we roll back to it and feed only the final answer.
+        // the assistant header; once the reply is done we roll back to it and feed only the final answer.
         // `quiet` prints nothing to stdout (the pipe mode returns the text instead).
         auto run_turn = [&](const std::string& msg, bool first, bool quiet = false) -> Turn {
             std::string head;
-            if (!first) head += "\n";  // newline after the previous <|im_end|>
-            if (fmt_q4) {
+            if (fmt_ds41) {
                 if (first) {
-                    head += "<|im_start|>system\nReasoning effort is set to " + (o.think ? o.effort : std::string("off")) + ".";
-                    if (!o.tools.empty()) head += "\n\n" + o.tools;
-                    head += "<|im_end|>\n";
-                    if (!o.system.empty()) head += "<|im_start|>system\n" + o.system + "<|im_end|>\n";
+                    head += "<｜begin▁of▁sentence｜>";
+                    if (o.think || !o.system.empty() || !o.tools.empty()) {
+                        head += "<｜System｜>";
+                        if (o.think)
+                            head += "Reasoning Effort: " + ds41_effort_budget(o.effort) +
+                                    " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+                        head += o.system;
+                        if (!o.tools.empty()) head += (o.system.empty() ? "" : "\n\n") + o.tools;
+                    }
                 }
-                for (const std::string& r : tool_results) head += "<|im_start|>tool\n" + r + "\n<|im_end|>\n";
-                if (tool_results.empty() || !msg.empty()) head += "<|im_start|>user\n" + msg + "<|im_end|>\n";
+                head += "<｜User｜>";
+                bool any_u = false;
+                for (const std::string& r : tool_results) {
+                    if (any_u) head += "\n\n";
+                    head += "<tool_result>" + r + "</tool_result>";
+                    any_u = true;
+                }
+                if (!msg.empty() || !any_u) {
+                    if (any_u) head += "\n\n";
+                    head += msg;
+                }
+                head += "<｜Assistant｜>";
             } else {
-                if (first && !o.system.empty()) head += "<|im_start|>system\n" + o.system + (o.tools.empty() ? "" : "\n\n" + o.tools) + "<|im_end|>\n";
-                std::string user = msg;
-                for (const std::string& r : tool_results) user += (user.empty() ? "" : "\n") + ("<tool_response>\n" + r + "\n</tool_response>");
-                head += "<|im_start|>user\n" + user + "<|im_end|>\n";
+                if (!first) head += "\n";  // newline after the previous <|im_end|>
+                if (fmt_q4) {
+                    if (first) {
+                        head += "<|im_start|>system\nReasoning effort is set to " + (o.think ? o.effort : std::string("off")) + ".";
+                        if (!o.tools.empty()) head += "\n\n" + o.tools;
+                        head += "<|im_end|>\n";
+                        if (!o.system.empty()) head += "<|im_start|>system\n" + o.system + "<|im_end|>\n";
+                    }
+                    for (const std::string& r : tool_results) head += "<|im_start|>tool\n" + r + "\n<|im_end|>\n";
+                    if (tool_results.empty() || !msg.empty()) head += "<|im_start|>user\n" + msg + "<|im_end|>\n";
+                } else {
+                    if (first && !o.system.empty()) head += "<|im_start|>system\n" + o.system + (o.tools.empty() ? "" : "\n\n" + o.tools) + "<|im_end|>\n";
+                    std::string user = msg;
+                    for (const std::string& r : tool_results) user += (user.empty() ? "" : "\n") + ("<tool_response>\n" + r + "\n</tool_response>");
+                    head += "<|im_start|>user\n" + user + "<|im_end|>\n";
+                }
+                head += "<|im_start|>assistant\n";
             }
-            head += "<|im_start|>assistant\n";
             tool_results.clear();
             std::vector<int> ids = tok.encode(head);
-            const std::vector<int> gen_prompt = tok.encode(fmt_q4 ? (o.think ? "<think>" : "<think></think>")
-                                                                  : (o.think ? "<think>\n" : "<think>\n\n</think>\n\n"));
+            const std::vector<int> gen_prompt = tok.encode(
+                fmt_ds41 ? (o.think ? "<think>" : "</think>")
+                         : (fmt_q4 ? (o.think ? "<think>" : "<think></think>")
+                                   : (o.think ? "<think>\n" : "<think>\n\n</think>\n\n")));
             if (be->pos() + (int)(ids.size() + gen_prompt.size()) >= be->max_ctx()) throw std::runtime_error("context full");
 
             auto ts = std::chrono::steady_clock::now();
@@ -625,7 +704,9 @@ int main(int argc, char** argv) {
                 content = b == std::string::npos ? "" : content.substr(b);
                 while (!content.empty() && std::isspace((unsigned char)content.back())) content.pop_back();
                 be->restore_state();
-                std::vector<int> tail = tok.encode(content + "<|im_end|>");
+                const std::string end_tok = fmt_ds41 ? "</think>" + content + "<｜end▁of▁sentence｜>"
+                                                     : content + "<|im_end|>";
+                std::vector<int> tail = tok.encode(end_tok);
                 be->forward(tail.data(), (int)tail.size(), logits.data());
             }
             std::fprintf(stderr, "\n[prefill %zu tok %.1f tok/s | gen %d tok %.2f tok/s | ctx %d", n_prefill,
@@ -649,7 +730,8 @@ int main(int argc, char** argv) {
             // turn otherwise; "user" may then be left out), "tools":TEXT (the tool list, put into the system turn),
             // "effort":"xhigh"|"high"|"low" (Qwen4 format).
             // With stream, {"delta":TEXT} lines precede the reply; generation stops early once interrupt_file exists.
-            std::printf("{\"ready\":true,\"ctx\":%d,\"chat_format\":\"%s\"}\n", be->max_ctx(), fmt_q4 ? "qwen4" : "qwen3.8");
+            std::printf("{\"ready\":true,\"ctx\":%d,\"chat_format\":\"%s\"}\n", be->max_ctx(),
+                        fmt_ds41 ? "deepseek41" : (fmt_q4 ? "qwen4" : "qwen3.8"));
             std::fflush(stdout);
             const Options base = o;
             bool first = true;

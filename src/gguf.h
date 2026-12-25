@@ -10,7 +10,7 @@
 
 // ggml tensor types used by the GGUF quantizations we can run.
 enum class GType : uint32_t {
-    F32 = 0, F16 = 1, Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ4_NL = 20, BF16 = 30, Unknown = 0xFFFF
+    F32 = 0, F16 = 1, Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ4_NL = 20, BF16 = 30, MXFP4 = 39, Unknown = 0xFFFF
 };
 const char* gtype_name(GType t);
 // Weights per quantization block and bytes per block (1/element size for the float types, 0/0 if unsupported).
@@ -40,8 +40,12 @@ struct GValue {
 class Gguf {
 public:
     // `path` is a directory holding *.gguf shards or one .gguf file (its sibling shards are loaded too).
-    explicit Gguf(const std::string& path);
+    // When `mmap_limit_bytes > 0`, shards larger than that limit are header-parsed via file I/O without mmap
+    // (their tensors have data == nullptr and are read on demand from file_path + file_offset).
+    explicit Gguf(const std::string& path, size_t mmap_limit_bytes = 0);
     static bool is_gguf_path(const std::string& path);
+    // Reads only the first shard's metadata to return general.architecture (empty if unreadable).
+    static std::string peek_architecture(const std::string& path);
     // Throws unless every shard of a split model was found (the metadata alone needs only the first one).
     void check_complete() const;
 
@@ -57,7 +61,7 @@ public:
     const std::string& dir() const { return dir_; }
 
 private:
-    void add_file(const std::string& path);
+    void add_file(const std::string& path, size_t mmap_limit_bytes);
     std::string dir_;
     std::vector<std::unique_ptr<MappedFile>> files_;
     std::unordered_map<std::string, GValue> kv_;

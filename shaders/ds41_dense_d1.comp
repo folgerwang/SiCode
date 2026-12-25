@@ -1,0 +1,120 @@
+// Fast coalesced exact-FP32-activation single-token (n==1) dense matvec for planar Q8_0 and F32.
+// Eliminates NT=8 register pressure, achieves 100% 128-byte coalesced LDG.E.128 loads across each
+// 32-lane warp, and avoids activation quantization error & q4_quant_x barriers!
+// Variants:
+//   C_Q8 (default): 8 rows/WG, 1 subgroup/row, coalesced uvec4 (16 int8 weights/lane)
+//   C_Q8 + SWIGLU (+ SWIGLU_CLAMP): fused gate + up + clamped SwiGLU
+//   C_Q8 + GROUPED: 3D grid gl_WorkGroupID.z = group index (for DeepSeek-V4.1 grouped wo_a)
+//   C_Q8 + WIDE: 1 WG = 256 threads/row (for small-row, wide-K matrices)
+//   C_F32 + WIDE: 1 WG = 256 threads/row, coalesced vec4 loads (for hc_attn_fn, hc_ffn_fn, router)
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint64_t w1, s1, w2, s2, x, y;
+    uint rows, cols, n, x_stride, y_stride, post;
+    float post_scale;
+} pc;
+
+vec4 i8x4(uint w) { return vec4(ivec4(uvec4(w << 24, w << 16, w << 8, w)) >> ivec4(24)); }
+
+#if defined(WIDE)
+shared float red[8];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    float acc = 0.0;
+#if defined(C_F32)
+    const uint n4 = pc.cols >> 2u;
+    F4 W = F4(pc.w1 + uint64_t(row) * uint64_t(pc.cols) * 4u);
+    F4 X = F4(pc.x);
+    for (uint v = tid; v < n4; v += 256u) acc += dot(W.v[v], X.v[v]);
+#else
+    const uint chunks = pc.cols >> 4u;
+    const uint nblk = pc.cols >> 5u;
+    U4 W = U4(pc.w1 + uint64_t(row) * uint64_t(pc.cols));
+    F32 S = F32(pc.s1 + uint64_t(row) * uint64_t(nblk) * 4u);
+    F4 X = F4(pc.x);
+    for (uint c = tid; c < chunks; c += 256u) {
+        const uvec4 q = W.v[c];
+        const float sc = S.v[c >> 1u];
+        const uint xb = c * 4u;
+        float d = dot(i8x4(q.x), X.v[xb + 0u]) + dot(i8x4(q.y), X.v[xb + 1u])
+                + dot(i8x4(q.z), X.v[xb + 2u]) + dot(i8x4(q.w), X.v[xb + 3u]);
+        acc = fma(d, sc, acc);
+    }
+#endif
+    const float r = subgroupAdd(acc);
+    if (lane == 0u) red[sg] = r;
+    barrier();
+    if (sg == 0u && lane == 0u) {
+        float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+        if (pc.post == 1u) tot = silu(tot * pc.post_scale);
+        F32(pc.y).v[row] = tot;
+    }
+}
+
+#else
+void main() {
+    const uint team = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint row = gl_WorkGroupID.x * 8u + team;
+    if (row >= pc.rows) return;
+    const uint chunks = pc.cols >> 4u;
+    const uint nblk = pc.cols >> 5u;
+
+#ifdef GROUPED
+    const uint grp = gl_WorkGroupID.z;
+    const uint64_t w1_base = pc.w1 + uint64_t(grp) * uint64_t(pc.rows) * uint64_t(pc.cols);
+    const uint64_t s1_base = pc.s1 + uint64_t(grp) * uint64_t(pc.rows) * uint64_t(nblk) * 4u;
+    const uint64_t x_base  = pc.x  + uint64_t(grp) * uint64_t(pc.cols) * 4u;
+    const uint64_t y_base  = pc.y  + uint64_t(grp) * uint64_t(pc.rows) * 4u;
+#else
+    const uint64_t w1_base = pc.w1, s1_base = pc.s1, x_base = pc.x, y_base = pc.y;
+#endif
+
+    U4 W1 = U4(w1_base + uint64_t(row) * uint64_t(pc.cols));
+    F32 S1 = F32(s1_base + uint64_t(row) * uint64_t(nblk) * 4u);
+    F4 X = F4(x_base);
+#ifdef SWIGLU
+    U4 W2 = U4(pc.w2 + uint64_t(row) * uint64_t(pc.cols));
+    F32 S2 = F32(pc.s2 + uint64_t(row) * uint64_t(nblk) * 4u);
+#endif
+
+    float acc1 = 0.0;
+#ifdef SWIGLU
+    float acc2 = 0.0;
+#endif
+    for (uint c = lane; c < chunks; c += 32u) {
+        const uvec4 q1 = W1.v[c];
+        const float sc1 = S1.v[c >> 1u];
+        const uint xb = c * 4u;
+        const vec4 x0 = X.v[xb + 0u], x1 = X.v[xb + 1u], x2 = X.v[xb + 2u], x3 = X.v[xb + 3u];
+        float d1 = dot(i8x4(q1.x), x0) + dot(i8x4(q1.y), x1) + dot(i8x4(q1.z), x2) + dot(i8x4(q1.w), x3);
+        acc1 = fma(d1, sc1, acc1);
+#ifdef SWIGLU
+        const uvec4 q2 = W2.v[c];
+        const float sc2 = S2.v[c >> 1u];
+        float d2 = dot(i8x4(q2.x), x0) + dot(i8x4(q2.y), x1) + dot(i8x4(q2.z), x2) + dot(i8x4(q2.w), x3);
+        acc2 = fma(d2, sc2, acc2);
+#endif
+    }
+
+    float r = subgroupAdd(acc1);
+#ifdef SWIGLU
+#ifdef SWIGLU_CLAMP
+    float r2 = clamp(subgroupAdd(acc2), -float(SWIGLU_CLAMP), float(SWIGLU_CLAMP));
+    r = silu(min(r, float(SWIGLU_CLAMP))) * r2;
+#else
+    r = silu(r) * subgroupAdd(acc2);
+#endif
+#endif
+    if (lane == 0u) {
+        if (pc.post == 1u) r = silu(r * pc.post_scale);
+        F32(y_base).v[row] = r;
+    }
+}
+#endif

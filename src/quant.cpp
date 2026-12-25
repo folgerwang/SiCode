@@ -26,6 +26,15 @@ inline float h2f(const uint8_t* p) {
 }
 
 const int8_t kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+// Doubled OCP E2M1 grid paired with e8m0_to_f32_half() (matches ggml kvalues_mxfp4).
+alignas(16) const int8_t kMxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+inline float e8m0_to_f32_half(uint8_t x) {
+    const uint32_t bits = x < 2 ? (0x00200000u << x) : ((uint32_t)(x - 1) << 23);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
 
 // 6-bit (scale, min) pair `j` of a K-quant super-block.
 inline void scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
@@ -97,6 +106,30 @@ void dq_iq4_nl(const uint8_t* p, int cols, float* out) {
             out[j + i + 16] = d * kIq4nl[qs[i] >> 4];
         }
     }
+}
+
+void dq_mxfp4(const uint8_t* p, int cols, float* out) {
+#ifdef QW_AVX512
+    const __m128i lut = _mm_load_si128((const __m128i*)kMxfp4);
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    for (int j = 0; j < cols; j += 32, p += 17) {
+        const __m512 dv = _mm512_set1_ps(e8m0_to_f32_half(p[0]));
+        const __m128i q = _mm_loadu_si128((const __m128i*)(p + 1));
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, m4));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m4));
+        _mm512_storeu_ps(out + j, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo)), dv));
+        _mm512_storeu_ps(out + j + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi)), dv));
+    }
+#else
+    for (int j = 0; j < cols; j += 32, p += 17) {
+        const float d = e8m0_to_f32_half(p[0]);
+        const uint8_t* qs = p + 1;
+        for (int i = 0; i < 16; i++) {
+            out[j + i] = d * kMxfp4[qs[i] & 0xF];
+            out[j + i + 16] = d * kMxfp4[qs[i] >> 4];
+        }
+    }
+#endif
 }
 
 // Q4_K (hi == nullptr inside) and Q5_K share the layout apart from the 32 high-bit bytes of Q5_K.
@@ -180,6 +213,87 @@ float dot_q8_0(const uint8_t* p, const float* x, int cols) {
         total += a * h2f(p);
     }
     return total;
+#endif
+}
+
+float dot_mxfp4(const uint8_t* p, const float* x, int cols) {
+#ifdef QW_AVX512
+    const __m128i lut = _mm_load_si128((const __m128i*)kMxfp4);
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    __m512 tot0 = _mm512_setzero_ps();
+    __m512 tot1 = _mm512_setzero_ps();
+    int j = 0;
+    for (; j + 64 <= cols; j += 64, p += 34) {
+        _mm_prefetch((const char*)(p + 136), _MM_HINT_T0);
+        const __m128i q0 = _mm_loadu_si128((const __m128i*)(p + 1));
+        const __m128i lo0 = _mm_shuffle_epi8(lut, _mm_and_si128(q0, m4));
+        const __m128i hi0 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q0, 4), m4));
+        __m512 a0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo0)), _mm512_loadu_ps(x + j));
+        a0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi0)), _mm512_loadu_ps(x + j + 16), a0);
+        tot0 = _mm512_fmadd_ps(a0, _mm512_set1_ps(e8m0_to_f32_half(p[0])), tot0);
+
+        const __m128i q1 = _mm_loadu_si128((const __m128i*)(p + 18));
+        const __m128i lo1 = _mm_shuffle_epi8(lut, _mm_and_si128(q1, m4));
+        const __m128i hi1 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q1, 4), m4));
+        __m512 a1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo1)), _mm512_loadu_ps(x + j + 32));
+        a1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi1)), _mm512_loadu_ps(x + j + 48), a1);
+        tot1 = _mm512_fmadd_ps(a1, _mm512_set1_ps(e8m0_to_f32_half(p[17])), tot1);
+    }
+    for (; j < cols; j += 32, p += 17) {
+        const __m128i q = _mm_loadu_si128((const __m128i*)(p + 1));
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, m4));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m4));
+        __m512 a = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo)), _mm512_loadu_ps(x + j));
+        a = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi)), _mm512_loadu_ps(x + j + 16), a);
+        tot0 = _mm512_fmadd_ps(a, _mm512_set1_ps(e8m0_to_f32_half(p[0])), tot0);
+    }
+    return _mm512_reduce_add_ps(_mm512_add_ps(tot0, tot1));
+#else
+    float total = 0;
+    for (int j = 0; j < cols; j += 32, p += 17) {
+        const float d = e8m0_to_f32_half(p[0]);
+        const uint8_t* qs = p + 1;
+        float a = 0;
+        for (int i = 0; i < 16; i++)
+            a += kMxfp4[qs[i] & 0xF] * x[j + i] + kMxfp4[qs[i] >> 4] * x[j + i + 16];
+        total += a * d;
+    }
+    return total;
+#endif
+}
+
+// Fused gate + up MXFP4 dot product: loads x[j..j+31] once for both rows.
+inline void dot_mxfp4_pair(const uint8_t* pg, const uint8_t* pu, const float* x, int cols, float& g_out, float& u_out) {
+#ifdef QW_AVX512
+    const __m128i lut = _mm_load_si128((const __m128i*)kMxfp4);
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    __m512 tg = _mm512_setzero_ps();
+    __m512 tu = _mm512_setzero_ps();
+    for (int j = 0; j < cols; j += 32, pg += 17, pu += 17) {
+        _mm_prefetch((const char*)(pg + 136), _MM_HINT_T0);
+        _mm_prefetch((const char*)(pu + 136), _MM_HINT_T0);
+        const __m512 x0 = _mm512_loadu_ps(x + j);
+        const __m512 x1 = _mm512_loadu_ps(x + j + 16);
+
+        const __m128i qg = _mm_loadu_si128((const __m128i*)(pg + 1));
+        const __m128i lg = _mm_shuffle_epi8(lut, _mm_and_si128(qg, m4));
+        const __m128i hg = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(qg, 4), m4));
+        __m512 ag = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lg)), x0);
+        ag = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hg)), x1, ag);
+        tg = _mm512_fmadd_ps(ag, _mm512_set1_ps(e8m0_to_f32_half(pg[0])), tg);
+
+        const __m128i qu = _mm_loadu_si128((const __m128i*)(pu + 1));
+        const __m128i lu = _mm_shuffle_epi8(lut, _mm_and_si128(qu, m4));
+        const __m128i hu = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(qu, 4), m4));
+        __m512 au = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lu)), x0);
+        au = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hu)), x1, au);
+        tu = _mm512_fmadd_ps(au, _mm512_set1_ps(e8m0_to_f32_half(pu[0])), tu);
+    }
+    g_out = _mm512_reduce_add_ps(tg);
+    u_out = _mm512_reduce_add_ps(tu);
+#else
+    g_out = dot_mxfp4(pg, x, cols);
+    u_out = dot_mxfp4(pu, x, cols);
 #endif
 }
 
@@ -269,14 +383,15 @@ void project_block(const Job& j, int r0, std::vector<float>& buf) {
             const float* w = nullptr;
             if (m.type == GType::F32) {
                 w = (const float*)src;
-            } else if (m.type != GType::Q8_0) {
+            } else if (m.type != GType::Q8_0 && m.type != GType::MXFP4) {
                 buf.resize((size_t)RB * cols);
                 dequant_row(m.type, src, cols, buf.data());
                 w = buf.data();
             }
             for (int t = 0; t < j.n; t++) {
                 const float* x = j.x + (size_t)t * cols;
-                j.y[(size_t)t * rows + r] = w ? ck::dot_f32(w, x, cols) : dot_q8_0(src, x, cols);
+                j.y[(size_t)t * rows + r] = w ? ck::dot_f32(w, x, cols)
+                                              : (m.type == GType::MXFP4 ? dot_mxfp4(src, x, cols) : dot_q8_0(src, x, cols));
             }
         }
         return;
@@ -295,6 +410,22 @@ void run_block(const Job& j, int r0, std::vector<float>& buf) {
     }
     // Keep both projections of this row tile on the worker until SwiGLU is complete.
     const int nr = std::min(RB, j.m->rows - r0);
+    if (j.m->type == GType::MXFP4 && j.n == 1) {
+        const int cols = j.m->cols;
+        const float sc = j.row_scale ? j.row_scale[0] : 1.0f;
+        const float lim = j.swiglu_limit;
+        float* y = j.y + r0;
+        for (int r = 0; r < nr; r++) {
+            float g, u;
+            dot_mxfp4_pair(j.m->row(r0 + r), j.up->row(r0 + r), j.x, cols, g, u);
+            if (lim > 0.0f) {
+                g = std::min(g, lim);
+                u = std::clamp(u, -lim, lim);
+            }
+            y[r] = ck::silu(g) * u * sc;
+        }
+        return;
+    }
     GMat gate = *j.m, up = *j.up;
     gate.data = gate.row(r0);
     up.data = up.row(r0);
@@ -304,7 +435,17 @@ void run_block(const Job& j, int r0, std::vector<float>& buf) {
     project_block({&up, j.x, ups, j.n, j.xsum}, 0, buf);
     for (int t = 0; t < j.n; t++) {
         float* y = j.y + (size_t)t * j.m->rows + r0;
-        for (int r = 0; r < nr; r++) y[r] = ck::silu(gates[t * nr + r]) * ups[t * nr + r];
+        const float sc = j.row_scale ? j.row_scale[t] : 1.0f;
+        if (j.swiglu_limit > 0.0f) {
+            const float lim = j.swiglu_limit;
+            for (int r = 0; r < nr; r++) {
+                const float g = std::min(gates[t * nr + r], lim);
+                const float u = std::clamp(ups[t * nr + r], -lim, lim);
+                y[r] = ck::silu(g) * u * sc;
+            }
+        } else {
+            for (int r = 0; r < nr; r++) y[r] = ck::silu(gates[t * nr + r]) * ups[t * nr + r] * sc;
+        }
     }
 }
 
@@ -345,6 +486,7 @@ void dequant_row(GType type, const uint8_t* src, int cols, float* out) {
             break;
         case GType::Q5_1: dq_q5_1(src, cols, out); break;
         case GType::IQ4_NL: dq_iq4_nl(src, cols, out); break;
+        case GType::MXFP4: dq_mxfp4(src, cols, out); break;
         case GType::Q4_K: dq_q45_k(src, cols, out, false); break;
         case GType::Q5_K: dq_q45_k(src, cols, out, true); break;
         case GType::Q6_K: dq_q6_k(src, cols, out); break;
@@ -426,6 +568,7 @@ void run_jobs(ThreadPool& pool, const std::vector<Job>& jobs_in) {
                 sub.n = std::min(TOKEN_TILE, job.n - t0);
                 sub.x = job.x + (size_t)t0 * cols;
                 sub.y = job.y + (size_t)t0 * rows;
+                if (job.row_scale) sub.row_scale = job.row_scale + t0;
                 for (int64_t k = blk; k < end; k++) run_block(sub, (int)(k - start[j]) * RB, buf);
             }
             blk = end;

@@ -1,0 +1,294 @@
+// DeepSeek-V4.1 mHC (Sinkhorn-Knopp), RMSNorm, Engram gated fusion, and clamped SwiGLU kernels.
+#version 460
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+#if defined(RMSNORM)
+// One workgroup per token: y[t, d] = x[t, d] * rsqrt(mean(x[t]^2) + eps) * (w != 0 ? w[d] : 1)
+layout(push_constant) uniform PC { uint64_t x, w, y; uint dim; float eps; } pc;
+shared float sh[8];
+void main() {
+    const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint n4 = pc.dim >> 2u;
+    F4 X4 = F4(pc.x + uint64_t(t) * pc.dim * 4u);
+    F4 Y4 = F4(pc.y + uint64_t(t) * pc.dim * 4u);
+    float ss = 0.0;
+    for (uint i = tid; i < n4; i += 256u) {
+        vec4 v = X4.v[i];
+        ss += dot(v, v);
+    }
+    ss = subgroupAdd(ss);
+    if (lane == 0u) sh[sg] = ss;
+    barrier();
+    if (sg == 0u) {
+        float s = lane < 8u ? sh[lane] : 0.0;
+        s = subgroupAdd(s);
+        if (lane == 0u) sh[0] = inversesqrt(s / float(pc.dim) + pc.eps);
+    }
+    barrier();
+    const float inv = sh[0];
+    if (pc.w != 0ul) {
+        F4 W4 = F4(pc.w);
+        for (uint i = tid; i < n4; i += 256u) Y4.v[i] = X4.v[i] * inv * W4.v[i];
+    } else {
+        for (uint i = tid; i < n4; i += 256u) Y4.v[i] = X4.v[i] * inv;
+    }
+}
+
+#elif defined(BROADCAST)
+// Broadcasts emb[n, dim] into h[n, hc, dim] and sets pre_prev[n, hc] = [1, 0, ...].
+layout(push_constant) uniform PC { uint64_t emb, h, pre; uint dim, hc, n; } pc;
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint total = pc.n * pc.dim;
+    if (idx >= total) return;
+    const uint t = idx / pc.dim, d = idx % pc.dim;
+    const float v = F32(pc.emb).v[idx];
+    for (uint s = 0u; s < pc.hc; s++)
+        F32(pc.h).v[(t * pc.hc + s) * pc.dim + d] = v;
+    if (d < pc.hc)
+        F32(pc.pre).v[t * pc.hc + d] = (d == 0u) ? 1.0 : 0.0;
+}
+
+#elif defined(SINKHORN)
+// One thread per token: splits mixes[n, (2+hc)*hc] into pre[n, hc], post[n, hc], comb[n, hc, hc]
+// with `iters` Sinkhorn-Knopp doubly-stochastic iterations (hc <= 8).
+layout(push_constant) uniform PC {
+    uint64_t mixes, hc_scale, hc_base, pre, post, comb;
+    uint n, hc, iters;
+    float eps;
+} pc;
+void main() {
+    const uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.n) return;
+    const uint hc = pc.hc, mix_dim = (2u + hc) * hc;
+    F32 M = F32(pc.mixes + uint64_t(t) * mix_dim * 4u);
+    F32 SC = F32(pc.hc_scale);
+    F32 B = F32(pc.hc_base);
+    F32 PR = F32(pc.pre + uint64_t(t) * hc * 4u);
+    F32 PO = F32(pc.post + uint64_t(t) * hc * 4u);
+    F32 CB = F32(pc.comb + uint64_t(t) * hc * hc * 4u);
+
+    const float s0 = SC.v[0], s1 = SC.v[1], s2 = SC.v[2];
+    for (uint j = 0u; j < hc; j++) {
+        PR.v[j] = sigmoid(M.v[j] * s0 + B.v[j]) + pc.eps;
+        PO.v[j] = 2.0 * sigmoid(M.v[j + hc] * s1 + B.v[j + hc]);
+    }
+    if (hc == 4u) {
+        // Pure-register 4x4 Sinkhorn-Knopp (avoids dynamically-indexed float[8][8] local-memory spills!)
+        vec4 r0 = vec4(M.v[8],  M.v[9],  M.v[10], M.v[11]) * s2 + vec4(B.v[8],  B.v[9],  B.v[10], B.v[11]);
+        vec4 r1 = vec4(M.v[12], M.v[13], M.v[14], M.v[15]) * s2 + vec4(B.v[12], B.v[13], B.v[14], B.v[15]);
+        vec4 r2 = vec4(M.v[16], M.v[17], M.v[18], M.v[19]) * s2 + vec4(B.v[16], B.v[17], B.v[18], B.v[19]);
+        vec4 r3 = vec4(M.v[20], M.v[21], M.v[22], M.v[23]) * s2 + vec4(B.v[20], B.v[21], B.v[22], B.v[23]);
+
+        float m0 = max(max(r0.x, r0.y), max(r0.z, r0.w)); r0 = exp(r0 - m0); r0 = r0 / dot(r0, vec4(1.0)) + pc.eps;
+        float m1 = max(max(r1.x, r1.y), max(r1.z, r1.w)); r1 = exp(r1 - m1); r1 = r1 / dot(r1, vec4(1.0)) + pc.eps;
+        float m2 = max(max(r2.x, r2.y), max(r2.z, r2.w)); r2 = exp(r2 - m2); r2 = r2 / dot(r2, vec4(1.0)) + pc.eps;
+        float m3 = max(max(r3.x, r3.y), max(r3.z, r3.w)); r3 = exp(r3 - m3); r3 = r3 / dot(r3, vec4(1.0)) + pc.eps;
+
+        vec4 cinv = 1.0 / (r0 + r1 + r2 + r3 + pc.eps);
+        r0 *= cinv; r1 *= cinv; r2 *= cinv; r3 *= cinv;
+
+        for (uint it = 1u; it < pc.iters; it++) {
+            r0 /= (dot(r0, vec4(1.0)) + pc.eps);
+            r1 /= (dot(r1, vec4(1.0)) + pc.eps);
+            r2 /= (dot(r2, vec4(1.0)) + pc.eps);
+            r3 /= (dot(r3, vec4(1.0)) + pc.eps);
+            cinv = 1.0 / (r0 + r1 + r2 + r3 + pc.eps);
+            r0 *= cinv; r1 *= cinv; r2 *= cinv; r3 *= cinv;
+        }
+        F4 CB4 = F4(pc.comb + uint64_t(t) * 64u);
+        CB4.v[0] = r0; CB4.v[1] = r1; CB4.v[2] = r2; CB4.v[3] = r3;
+        return;
+    }
+    float c[8][8];
+    for (uint j = 0u; j < hc; j++) {
+        float rmax = -3.402823e38;
+        for (uint k = 0u; k < hc; k++) {
+            uint idx = j * hc + k + 2u * hc;
+            float v = M.v[idx] * s2 + B.v[idx];
+            c[j][k] = v;
+            rmax = max(rmax, v);
+        }
+        float rsum = 0.0;
+        for (uint k = 0u; k < hc; k++) {
+            c[j][k] = exp(c[j][k] - rmax);
+            rsum += c[j][k];
+        }
+        for (uint k = 0u; k < hc; k++) c[j][k] = c[j][k] / rsum + pc.eps;
+    }
+    for (uint k = 0u; k < hc; k++) {
+        float csum = 0.0;
+        for (uint j = 0u; j < hc; j++) csum += c[j][k];
+        float inv = 1.0 / (csum + pc.eps);
+        for (uint j = 0u; j < hc; j++) c[j][k] *= inv;
+    }
+    for (uint it = 1u; it < pc.iters; it++) {
+        for (uint j = 0u; j < hc; j++) {
+            float rsum = 0.0;
+            for (uint k = 0u; k < hc; k++) rsum += c[j][k];
+            float inv = 1.0 / (rsum + pc.eps);
+            for (uint k = 0u; k < hc; k++) c[j][k] *= inv;
+        }
+        for (uint k = 0u; k < hc; k++) {
+            float csum = 0.0;
+            for (uint j = 0u; j < hc; j++) csum += c[j][k];
+            float inv = 1.0 / (csum + pc.eps);
+            for (uint j = 0u; j < hc; j++) c[j][k] *= inv;
+        }
+    }
+    for (uint j = 0u; j < hc; j++)
+        for (uint k = 0u; k < hc; k++)
+            CB.v[j * hc + k] = c[j][k];
+}
+
+#elif defined(HC_PRE_NORM)
+// Fused hc_pre + RMSNorm: one workgroup per token.
+// x[d] = sum_s pre[t, s] * h[t, s, d]; out[t, d] = x[d] * rsqrt(mean(x^2) + eps) * w[d]
+layout(push_constant) uniform PC { uint64_t h, pre, w, out_buf; uint dim, hc; float eps; } pc;
+shared float sh[8];
+void main() {
+    const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    F32 H = F32(pc.h + uint64_t(t) * pc.hc * pc.dim * 4u);
+    F32 PR = F32(pc.pre + uint64_t(t) * pc.hc * 4u);
+    F32 W = F32(pc.w);
+    F32 Y = F32(pc.out_buf + uint64_t(t) * pc.dim * 4u);
+
+    float ss = 0.0;
+    if (pc.hc == 4u) {
+        const float p0 = PR.v[0], p1 = PR.v[1], p2 = PR.v[2], p3 = PR.v[3];
+        const uint n4 = pc.dim >> 2u;
+        F4 H4 = F4(pc.h + uint64_t(t) * 4u * pc.dim * 4u);
+        F4 Y4 = F4(pc.out_buf + uint64_t(t) * pc.dim * 4u);
+        for (uint i = tid; i < n4; i += 256u) {
+            vec4 acc = p0 * H4.v[i] + p1 * H4.v[n4 + i] + p2 * H4.v[2u * n4 + i] + p3 * H4.v[3u * n4 + i];
+            Y4.v[i] = acc;
+            ss += dot(acc, acc);
+        }
+        ss = subgroupAdd(ss);
+        if (lane == 0u) sh[sg] = ss;
+        barrier();
+        if (sg == 0u) {
+            float s = lane < 8u ? sh[lane] : 0.0;
+            s = subgroupAdd(s);
+            if (lane == 0u) sh[0] = inversesqrt(s / float(pc.dim) + pc.eps);
+        }
+        barrier();
+        const float inv = sh[0];
+        F4 W4 = F4(pc.w);
+        for (uint i = tid; i < n4; i += 256u) Y4.v[i] = Y4.v[i] * inv * W4.v[i];
+        return;
+    }
+    float p[8];
+    for (uint s = 0u; s < pc.hc; s++) p[s] = PR.v[s];
+    for (uint d = tid; d < pc.dim; d += 256u) {
+        float acc = 0.0;
+        for (uint s = 0u; s < pc.hc; s++) acc += p[s] * H.v[s * pc.dim + d];
+        Y.v[d] = acc;
+        ss += acc * acc;
+    }
+    ss = subgroupAdd(ss);
+    if (lane == 0u) sh[sg] = ss;
+    barrier();
+    if (sg == 0u) {
+        float s = lane < 8u ? sh[lane] : 0.0;
+        s = subgroupAdd(s);
+        if (lane == 0u) sh[0] = inversesqrt(s / float(pc.dim) + pc.eps);
+    }
+    barrier();
+    const float inv = sh[0];
+    for (uint d = tid; d < pc.dim; d += 256u) Y.v[d] = Y.v[d] * inv * W.v[d];
+}
+
+#elif defined(HC_POST)
+// h_out[t, dst, d] = post[t, dst] * x[t, d] + sum_src comb[t, src, dst] * res[t, src, d]
+layout(push_constant) uniform PC { uint64_t x, res, post, comb, out_buf; uint n, dim, hc; } pc;
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n * pc.dim) return;
+    const uint t = idx / pc.dim, d = idx % pc.dim, hc = pc.hc;
+    const float xv = F32(pc.x).v[idx];
+    F32 R = F32(pc.res + uint64_t(t) * hc * pc.dim * 4u);
+    F32 PO = F32(pc.post + uint64_t(t) * hc * 4u);
+    F32 CB = F32(pc.comb + uint64_t(t) * hc * hc * 4u);
+    F32 O = F32(pc.out_buf + uint64_t(t) * hc * pc.dim * 4u);
+
+    if (hc == 4u) {
+        const uint D = pc.dim;
+        const vec4 rv = vec4(R.v[d], R.v[D + d], R.v[2u * D + d], R.v[3u * D + d]);
+        const vec4 po = F4(pc.post + uint64_t(t) * 16u).v[0];
+        F4 CB4 = F4(pc.comb + uint64_t(t) * 64u);
+        const vec4 c0 = CB4.v[0], c1 = CB4.v[1], c2 = CB4.v[2], c3 = CB4.v[3];
+        const vec4 outv = po * xv + c0 * rv.x + c1 * rv.y + c2 * rv.z + c3 * rv.w;
+        O.v[d] = outv.x; O.v[D + d] = outv.y; O.v[2u * D + d] = outv.z; O.v[3u * D + d] = outv.w;
+        return;
+    }
+    float rv[8];
+    for (uint s = 0u; s < hc; s++) rv[s] = R.v[s * pc.dim + d];
+    for (uint dst = 0u; dst < hc; dst++) {
+        float acc = PO.v[dst] * xv;
+        for (uint src = 0u; src < hc; src++) acc += CB.v[src * hc + dst] * rv[src];
+        O.v[dst * pc.dim + d] = acc;
+    }
+}
+
+#elif defined(ENGRAM_FUSE)
+// One workgroup per (token t, stream s):
+// Computes normalized dot(h[t,s], egate[s], key[t,s]) -> signed-sqrt sigmoid gate -> h[t,s] += gate * val[t]
+layout(push_constant) uniform PC { uint64_t h, kv, egate; uint dim, hc; float eps; } pc;
+shared float sh_h[8], sh_k[8], sh_d[8];
+void main() {
+    const uint t = gl_WorkGroupID.x, s = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint D = pc.dim, hc = pc.hc;
+    F32 H = F32(pc.h + uint64_t(t * hc + s) * D * 4u);
+    F32 K = F32(pc.kv + uint64_t(t * (hc + 1u) + s) * D * 4u);
+    F32 V = F32(pc.kv + uint64_t(t * (hc + 1u) + hc) * D * 4u);
+    F32 G = F32(pc.egate + uint64_t(s) * D * 4u);
+
+    float lh = 0.0, lk = 0.0, ld = 0.0;
+    for (uint d = tid; d < D; d += 256u) {
+        float hv = H.v[d], kv = K.v[d], gv = G.v[d];
+        lh += hv * hv;
+        lk += kv * kv;
+        ld += hv * gv * kv;
+    }
+    lh = subgroupAdd(lh);
+    lk = subgroupAdd(lk);
+    ld = subgroupAdd(ld);
+    if (lane == 0u) { sh_h[sg] = lh; sh_k[sg] = lk; sh_d[sg] = ld; }
+    barrier();
+    if (sg == 0u) {
+        float th = subgroupAdd(lane < 8u ? sh_h[lane] : 0.0);
+        float tk = subgroupAdd(lane < 8u ? sh_k[lane] : 0.0);
+        float td = subgroupAdd(lane < 8u ? sh_d[lane] : 0.0);
+        if (lane == 0u) {
+            float rstd = inversesqrt(th / float(D) + pc.eps) * inversesqrt(tk / float(D) + pc.eps);
+            float sc = td * rstd * inversesqrt(float(D));
+            float mag = sqrt(max(abs(sc), 1e-6));
+            float signed_mag = sc < 0.0 ? -mag : mag;
+            sh_d[0] = sigmoid(signed_mag);
+        }
+    }
+    barrier();
+    const float gate = sh_d[0];
+    for (uint d = tid; d < D; d += 256u) H.v[d] += gate * V.v[d];
+}
+
+#elif defined(SWIGLU_CLAMP_OP)
+// out[i] = silu(min(g[i], lim)) * clamp(u[i], -lim, lim)
+layout(push_constant) uniform PC { uint64_t g, u, out_buf; uint total; float lim; } pc;
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.total) return;
+    float gv = F32(pc.g).v[i], uv = F32(pc.u).v[i];
+    if (pc.lim > 0.0) {
+        gv = min(gv, pc.lim);
+        uv = clamp(uv, -pc.lim, pc.lim);
+    }
+    F32(pc.out_buf).v[i] = silu(gv) * uv;
+}
+#endif

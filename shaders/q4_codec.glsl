@@ -4,8 +4,45 @@
 //   C_Q5K  native Q5_K super-blocks (176 bytes / 256 weights)
 //   C_Q51  native Q5_1 blocks (24 bytes / 32 weights)
 //   C_Q6K  Q6_K repacked to 212 bytes / 256 weights (the native 210-byte blocks are not 4-byte aligned)
+//   C_MXFP4 native MXFP4 blocks (17 bytes / 32 weights: e8m0 byte + 16 nibble bytes)
 //   C_F32  plain floats
 // decode8(w, s, cols, row, u, a0, a1) returns weights [8u, 8u + 8) of `row`.
+
+// Branchless ALU decode for doubled OCP E2M1 grid {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12}
+// (zero memory/LUT spills: 0xC8643210 packs unsigned magnitudes at 4 bits each).
+int mxfp4_val(uint n) {
+    int v = int((0xC8643210u >> ((n & 7u) * 4u)) & 15u);
+    int s = -int(n >> 3u);
+    return (v ^ s) - s;
+}
+
+float e8m0_to_f32_half(uint e) {
+    uint bits = e < 2u ? (0x00200000u << e) : ((e - 1u) << 23u);
+    return uintBitsToFloat(bits);
+}
+
+uint load_u32_unaligned(U32 W, uint byteOff) {
+    uint wi = byteOff >> 2u;
+    uint bo = (byteOff & 3u) * 8u;
+    if (bo == 0u) return W.v[wi];
+    return (W.v[wi] >> bo) | (W.v[wi + 1u] << (32u - bo));
+}
+
+vec4 mxfp4x4(uint q, uint sh) {
+    return vec4(
+        float(mxfp4_val((q >> (sh +  0u)) & 15u)),
+        float(mxfp4_val((q >> (sh +  8u)) & 15u)),
+        float(mxfp4_val((q >> (sh + 16u)) & 15u)),
+        float(mxfp4_val((q >> (sh + 24u)) & 15u)));
+}
+
+uint mxfp4x4_i8(uint q, uint sh) {
+    uint b0 = uint(mxfp4_val((q >> (sh +  0u)) & 15u)) & 0xFFu;
+    uint b1 = uint(mxfp4_val((q >> (sh +  8u)) & 15u)) & 0xFFu;
+    uint b2 = uint(mxfp4_val((q >> (sh + 16u)) & 15u)) & 0xFFu;
+    uint b3 = uint(mxfp4_val((q >> (sh + 24u)) & 15u)) & 0xFFu;
+    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
 
 // four 4-bit fields of w, `sh` bits into each byte
 vec4 nib4(uint w, uint sh) { return vec4((uvec4(w) >> (uvec4(0u, 8u, 16u, 24u) + sh)) & 15u); }
@@ -46,6 +83,17 @@ void decode8(uint64_t w, uint64_t s, uint cols, uint row, uint u, out vec4 a0, o
     const uvec4 nsh = uvec4(0u, 8u, 16u, 24u) + (qt >> 1) * 4u, hsh = uvec4(0u, 8u, 16u, 24u) + qt * 2u;
     a0 = (vec4(((uvec4(W.v[ql]) >> nsh) & 15u) | (((uvec4(W.v[qh]) >> hsh) & 3u) << 4)) - 32.0) * sc;
     a1 = (vec4(((uvec4(W.v[ql + 1u]) >> nsh) & 15u) | (((uvec4(W.v[qh + 1u]) >> hsh) & 3u) << 4)) - 32.0) * sc;
+#elif defined(C_MXFP4)
+    U32 W = U32(w);
+    const uint blk = row * (cols >> 5u) + (u >> 2u);
+    const uint b = blk * 17u;
+    const uint e = (W.v[b >> 2u] >> ((b & 3u) * 8u)) & 0xFFu;
+    const float d = e8m0_to_f32_half(e);
+    const uint half_ = (u >> 1u) & 1u, part = u & 1u, sh = half_ * 4u;
+    const uint q0 = load_u32_unaligned(W, b + 1u + part * 8u);
+    const uint q1 = load_u32_unaligned(W, b + 1u + part * 8u + 4u);
+    a0 = mxfp4x4(q0, sh) * d;
+    a1 = mxfp4x4(q1, sh) * d;
 #elif defined(C_Q51)
     // block: d, m (f16) | qh (u32) | 16 bytes of nibbles; weights 0..15 are the low nibbles, 16..31 the high ones
     U32 W = U32(w);

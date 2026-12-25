@@ -27,7 +27,7 @@ from . import __version__, planners, sysinfo
 from . import orbit
 from .router_ml import PROVIDER_COST, RuntimeRouterML
 from .cli import (ARCHITECT_PROMPT, ARCHITECT_TOOLS, DELEGATE, SOLO_API_PROMPT, COMPACT_REQUEST, FALLBACK_MODELS, INIT_REQUEST, INSTRUCTION_FILES,
-                  MODEL_ALIASES, MODES, vram_cap, have_credentials, load_config, load_saved_key, save_config, short, valid_input)
+                  MODEL_ALIASES, MODES, max_ram_cap_gb, ram_cap, vram_cap, have_credentials, load_config, load_saved_key, save_config, short, valid_input)
 from .tools import MEDIA_EXTS, SKIP_DIRS, TOOLS, Workspace, clip, read_clipboard_media
 from .worker import DIRECT_PROMPT, WORKER_PROMPT, Engine, local_models, parse_reply, run_task
 
@@ -398,6 +398,7 @@ class Web:
         return {"version": __version__, "mode": self.mode, "modes": MODES, "model": self.a.model, "effort": self.a.effort,
                 "busy": busy_tasks[0] if busy_tasks else None, "busy_tasks": busy_tasks,
                 "key": have_credentials(), "planner": self.planner, "vram_cap": vram_cap(self.a),
+                "ram_cap": ram_cap(self.a), "ram_max_cap": max_ram_cap_gb(),
                 "watchdog_minutes": self.watchdog_minutes,
                 "mix_auto": self.mix_auto, "primary_planner": primary, "primary_effort": primary_effort,
                 "project_cloud_ratio": self.project_cloud_ratio,
@@ -561,7 +562,7 @@ class Web:
             t0 = time.time()
             self.engine = Engine(
                 self.a.exe, self.a.worker_model, self.a.backend, vram_cap_gb=vram_cap(self.a),
-                on_progress=loading,
+                ram_cap_gb=ram_cap(self.a), on_progress=loading,
             )
             self.update(note, text=f"{name} ready in {time.time() - t0:.0f} s "
                                    f"(context {self.engine.ctx:,} tokens)", status="done", progress=1.0)
@@ -579,6 +580,8 @@ class Web:
         """One request on the local model, streamed into the task. Returns (answer, stats)."""
         with self.engine_lock:
             engine = self.start_engine()
+            if self.stop:
+                raise KeyboardInterrupt
             # Determine ownership only after the previous local task has released the engine.
             t = self.task
             fresh = prior is None or not (self.local_open and self.engine_task == t.id)
@@ -1683,6 +1686,28 @@ class Web:
                 pass
             self.push_state()
             return {"path": chosen["path"], "changed": changed}
+        if path == "/api/ramcap":
+            try:
+                gb = max(0.0, float(body.get("gb") or 0))
+            except (TypeError, ValueError):
+                return {"error": "not a number"}
+            rmax = max_ram_cap_gb()
+            if gb > 0 and rmax > 0:
+                gb = min(gb, rmax)
+            changed = gb != ram_cap(self.a)
+            self.a.ram_cap = gb
+            try:
+                save_config(ram_cap_gb=gb)
+            except OSError:
+                pass
+            reloaded = False
+            with self.lock:
+                if changed and self.engine and not self.busy:
+                    self.engine.close()
+                    self.engine, self.engine_task, self.local_open = None, None, False
+                    reloaded = True
+            self.push_state()
+            return {"gb": gb, "max_gb": rmax, "reloaded": reloaded, "pending": changed and bool(self.engine)}
         if path == "/api/vramcap":
             try:
                 gb = max(0.0, float(body.get("gb") or 0))
